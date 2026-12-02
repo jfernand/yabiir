@@ -136,6 +136,11 @@ Not an operator, but π and σ need it to mean anything beyond one value.
 - **yabiir needs:** two ordered scans, merged in one pass: union, intersection and difference of two
   sorted key streams are three variations of the same merge loop.
 - **Note:** `UNION` is the set operator. `UNION ALL` is SQL's bag version, and out of scope.
+- **Status:** Chapter 8, *Tables and the Catalog*, drafted (2026-12-02). `yabiir-sql`'s `catalog`
+  module stores rows at `(table id, key)`, keeps the catalog as table 0 (`tables`, attributes stored
+  as text, as SQLite's `sqlite_schema` keeps `CREATE` text), and merges two sorted sides for the set
+  operators, skipping the sort when a sorted store already gives key order. The race between
+  concurrent `CREATE TABLE`s is measured (`book/code/ch08/`). Chapter 7 still comes before it.
 
 ### D4. Set-at-a-time `INSERT … SELECT`
 

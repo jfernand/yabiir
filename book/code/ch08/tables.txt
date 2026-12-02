@@ -1,0 +1,253 @@
+$ sql DIR "SELECT * FROM tables"
+plan:
+  From tables (table 0)
+    FullScan (fold: every row of every table)
+ key    | id | attributes
+--------+----+-----------------------------
+ tables | 0  | id integer, attributes text
+(1 row)
+rows visited: 2
+
+$ sql DIR "CREATE TABLE computers (maker TEXT, year INTEGER)"
+created table computers (id 1)
+
+$ dump-tail DIR 124
+f4 e7 8b 2e 64 00 00 00 02 00 00 00 00 00 00 00  ....d...........
+ec 0a 10 6b 02 00 00 00 14 00 00 00 26 00 00 00  ...k........&...
+01 80 00 00 00 00 00 00 00 02 63 6f 6d 70 75 74  ..........comput
+65 72 73 00 01 01 00 00 00 00 00 00 00 02 18 00  ers.............
+00 00 6d 61 6b 65 72 20 74 65 78 74 2c 20 79 65  ..maker.text,.ye
+61 72 20 69 6e 74 65 67 65 72 12 00 00 00 08 00  ar.integer......
+00 00 01 7f ff ff ff ff ff ff ff 02 6e 65 78 74  ............next
+5f 69 64 00 02 00 00 00 00 00 00 00              _id.........
+(124 bytes)
+
+$ sql DIR "CREATE TABLE consoles (maker TEXT, year INTEGER)"
+created table consoles (id 2)
+
+$ sql DIR "SELECT * FROM tables"
+plan:
+  From tables (table 0)
+    FullScan (fold: every row of every table)
+ key       | id | attributes
+-----------+----+-----------------------------
+ computers | 1  | maker text, year integer
+ tables    | 0  | id integer, attributes text
+ consoles  | 2  | maker text, year integer
+(3 rows)
+rows visited: 4
+
+$ sql DIR "CREATE TABLE computers (name TEXT)"
+error: table computers already exists
+
+$ sql DIR "CREATE TABLE games (title TEXT, title INTEGER)"
+error: there is already an attribute title
+
+$ sql DIR "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('atari-800', 'atari', 1979)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('ibm-pc', 'ibm', 1981)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('bbc-micro', 'acorn', 1981)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('c64', 'commodore', 1982)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('atari-2600', 'atari', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('nes', 'nintendo', 1983)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('master-system', 'sega', 1985)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('c64', 'commodore', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO tables VALUES ('games', 3, 'title text')"
+error: tables is written only by CREATE TABLE
+
+$ sql DIR "SELECT * FROM consoles"
+plan:
+  From consoles (table 2)
+    FullScan (fold: every row of every table)
+ key           | maker     | year
+---------------+-----------+------
+ master-system | sega      | 1985
+ atari-2600    | atari     | 1977
+ nes           | nintendo  | 1983
+ c64           | commodore | 1990
+(4 rows)
+rows visited: 14
+
+$ sql DIR "SELECT * FROM games"
+error: no table named games
+
+$ sql DIR "SELECT key, year FROM computers WHERE key = 'c64'"
+plan:
+  From computers (table 1)
+    Project key, year
+      Get 'c64' (get: one lookup)
+ key | year
+-----+------
+ c64 | 1982
+(1 row)
+rows visited: 1
+
+$ sql DIR "SELECT key, year FROM consoles WHERE key = 'c64'"
+plan:
+  From consoles (table 2)
+    Project key, year
+      Get 'c64' (get: one lookup)
+ key | year
+-----+------
+ c64 | 1990
+(1 row)
+rows visited: 1
+
+$ sql DIR "SELECT maker FROM computers INTERSECT SELECT maker FROM consoles"
+plan:
+  Intersect (merge)
+    Sort
+      From computers (table 1)
+        Project maker
+          FullScan (fold: every row of every table)
+    Sort
+      From consoles (table 2)
+        Project maker
+          FullScan (fold: every row of every table)
+ maker
+-----------
+ atari
+ commodore
+(2 rows)
+rows visited: 28
+
+$ sql DIR "SELECT maker FROM computers EXCEPT SELECT maker FROM consoles"
+plan:
+  Except (merge)
+    Sort
+      From computers (table 1)
+        Project maker
+          FullScan (fold: every row of every table)
+    Sort
+      From consoles (table 2)
+        Project maker
+          FullScan (fold: every row of every table)
+ maker
+----------
+ acorn
+ apple
+ ibm
+ sinclair
+(4 rows)
+rows visited: 28
+
+$ sql DIR "SELECT maker FROM computers UNION SELECT maker FROM consoles"
+plan:
+  Union (merge)
+    Sort
+      From computers (table 1)
+        Project maker
+          FullScan (fold: every row of every table)
+    Sort
+      From consoles (table 2)
+        Project maker
+          FullScan (fold: every row of every table)
+ maker
+-----------
+ acorn
+ apple
+ atari
+ commodore
+ ibm
+ nintendo
+ sega
+ sinclair
+(8 rows)
+rows visited: 28
+
+$ sql DIR "SELECT * FROM computers UNION SELECT * FROM consoles" --sorted
+plan:
+  Union (merge)
+    From computers (table 1)
+      FullScan (scan: the table's keys)
+    From consoles (table 2)
+      FullScan (scan: the table's keys)
+ key           | maker     | year
+---------------+-----------+------
+ apple-ii      | apple     | 1977
+ atari-2600    | atari     | 1977
+ atari-800     | atari     | 1979
+ bbc-micro     | acorn     | 1981
+ c64           | commodore | 1982
+ c64           | commodore | 1990
+ ibm-pc        | ibm       | 1981
+ master-system | sega      | 1985
+ nes           | nintendo  | 1983
+ zx-spectrum   | sinclair  | 1982
+(10 rows)
+rows visited: 10
+
+$ sql DIR "SELECT key FROM computers INTERSECT SELECT key FROM consoles" --sorted
+plan:
+  Intersect (merge)
+    From computers (table 1)
+      Project key
+        FullScan (scan: the table's keys)
+    From consoles (table 2)
+      Project key
+        FullScan (scan: the table's keys)
+ key
+-----
+ c64
+(1 row)
+rows visited: 10
+
+$ sql DIR "SELECT key FROM computers UNION SELECT year FROM consoles"
+error: the sides have different attributes: (key text) and (year integer)
+
+$ sql DIR "SELECT key, maker FROM computers UNION SELECT maker, key FROM consoles"
+plan:
+  Union (merge)
+    Sort
+      From computers (table 1)
+        Project key, maker
+          FullScan (fold: every row of every table)
+    Sort
+      From consoles (table 2)
+        Project maker, key
+          FullScan (fold: every row of every table)
+ key         | maker
+-------------+---------------
+ apple-ii    | apple
+ atari       | atari-2600
+ atari-800   | atari
+ bbc-micro   | acorn
+ c64         | commodore
+ commodore   | c64
+ ibm-pc      | ibm
+ nintendo    | nes
+ sega        | master-system
+ zx-spectrum | sinclair
+(10 rows)
+rows visited: 28
+
+$ create-race DIR
+8 threads, 250 tables each
+                    tables  shared ids  tables on them
+id from the rows      2000         290            1950
+CREATE TABLE          2000           0               0
+
+t0_0, t1_0, t2_0, t3_0 are all table 1
+INSERT INTO t0_0 VALUES ('row', 'in t0_0')
+SELECT * FROM t1_0 returns: row, in t0_0

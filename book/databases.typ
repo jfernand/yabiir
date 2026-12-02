@@ -28,6 +28,7 @@
 #include "chapters/05-delete.typ"
 #include "chapters/06-update.typ"
 #include "chapters/07-secondary-indexes.typ"
+#include "chapters/08-tables.typ"
 
 #appendices[
 #include "chapters/A-bags-and-nulls.typ"

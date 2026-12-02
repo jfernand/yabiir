@@ -1,0 +1,93 @@
+//! One SQL statement against a yabiir store that holds tables.
+//!
+//! usage: sql <store-dir> <statement> [--sorted]
+
+use yabiir::{Bitcask, Engine, KeyOrder, Options};
+use yabiir_sql::catalog::{self, Database, Outcome, Statement};
+use yabiir_sql::table::Rows;
+
+fn main() {
+    let usage = "usage: sql <store-dir> <statement> [--sorted]";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (dir, text) = match args.as_slice() {
+        [dir, text, ..] => (dir, text),
+        _ => panic!("{usage}"),
+    };
+    let key_order = match args.get(2).map(String::as_str) {
+        None => KeyOrder::Hashed,
+        Some("--sorted") => KeyOrder::Sorted,
+        Some(_) => panic!("{usage}"),
+    };
+    let statement = match catalog::parse(text) {
+        Ok(statement) => statement,
+        Err(e) => {
+            println!("syntax error {e}");
+            println!("  {text}");
+            println!("  {}^", " ".repeat(e.at));
+            return;
+        }
+    };
+    let store = Engine::open(dir, Options { key_order, ..Options::default() })
+        .expect("open the store");
+    let db = Database::open(&store).expect("open the catalog");
+    if let Statement::Query(query) = &statement {
+        match db.plan(query) {
+            Ok(plan) => {
+                println!("plan:");
+                for line in plan.to_string().lines() {
+                    println!("  {line}");
+                }
+            }
+            Err(e) => {
+                println!("error: {e}");
+                return;
+            }
+        }
+    }
+    match db.run(&statement) {
+        Ok(Outcome::Created(t)) => println!("created table {} (id {})", t.name, t.id),
+        Ok(Outcome::Inserted) => println!("inserted 1 row"),
+        Ok(Outcome::Deleted(d)) => println!("deleted {} {}", d.rows, rows_word(d.rows)),
+        Ok(Outcome::Updated(u)) => println!("updated {} {}", u.rows, rows_word(u.rows)),
+        Ok(Outcome::Rows(rows)) => print_rows(&rows),
+        Err(e) => println!("error: {e}"),
+    }
+    store.close().expect("close the store");
+}
+
+fn rows_word(n: usize) -> &'static str {
+    if n == 1 { "row" } else { "rows" }
+}
+
+fn print_rows(rows: &Rows) {
+    let cells: Vec<Vec<String>> = rows
+        .rows
+        .iter()
+        .map(|row| row.iter().map(ToString::to_string).collect())
+        .collect();
+    let widths: Vec<usize> = (0..rows.columns.len())
+        .map(|i| {
+            cells
+                .iter()
+                .map(|row| row[i].len())
+                .chain([rows.columns[i].len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |row: &[String]| {
+        let padded: Vec<String> =
+            row.iter().zip(&widths).map(|(c, w)| format!(" {c:<w$} ")).collect();
+        println!("{}", padded.join("|").trim_end());
+    };
+    line(&rows.columns);
+    println!(
+        "{}",
+        widths.iter().map(|w| "-".repeat(w + 2)).collect::<Vec<_>>().join("+")
+    );
+    for row in &cells {
+        line(row);
+    }
+    println!("({} {})", cells.len(), rows_word(cells.len()));
+    println!("rows visited: {}", rows.visited);
+}

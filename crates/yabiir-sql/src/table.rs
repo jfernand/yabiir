@@ -24,6 +24,7 @@ use std::ops::Bound;
 use yabiir::{Bitcask, Cond, Engine, KeyOrder, Op};
 
 use crate::ast::Literal;
+use crate::key::{decode_key, encode_key, prefix_range};
 use crate::parse::{ParseError, Parser, Token, tokenize};
 
 /// The set of values an attribute can take.
@@ -241,6 +242,19 @@ pub enum Error {
         domain: Domain,
         found: String,
     },
+    /// The catalog has no table with this name.
+    UnknownTable(String),
+    /// `CREATE TABLE` of a name the catalog already holds.
+    TableExists(String),
+    /// A write to the catalog's own table.
+    ReadOnlyTable(String),
+    /// `CREATE TABLE` listed one attribute twice, or `key`.
+    RepeatedAttribute(String),
+    /// The two sides of a set operator have different attributes.
+    NotUnionCompatible {
+        left: String,
+        right: String,
+    },
     /// `INSERT` of a key the store already holds.
     DuplicateKey(String),
     /// A stored value that doesn't decode with this schema.
@@ -264,6 +278,16 @@ impl fmt::Display for Error {
         match self {
             Error::Parse(e) => write!(f, "syntax error {e}"),
             Error::NoSuchTable(t) => write!(f, "no table named {t}; the only table is store"),
+            Error::UnknownTable(t) => write!(f, "no table named {t}"),
+            Error::TableExists(t) => write!(f, "table {t} already exists"),
+            Error::RepeatedAttribute(name) => write!(f, "there is already an attribute {name}"),
+            Error::ReadOnlyTable(t) => write!(f, "{t} is written only by CREATE TABLE"),
+            Error::NotUnionCompatible { left, right } => {
+                write!(
+                    f,
+                    "the sides have different attributes: ({left}) and ({right})"
+                )
+            }
             Error::NoSuchField(name) => write!(f, "no field named {name}"),
             Error::WrongArity { expected, found } => write!(
                 f,
@@ -425,36 +449,43 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
 }
 
 fn select(p: &mut Parser) -> Result<Select, ParseError> {
+    let (distinct, fields) = projection(p)?;
+    Ok(Select {
+        distinct,
+        fields,
+        condition: where_clause(p)?,
+    })
+}
+
+/// `SELECT [DISTINCT] fields`.
+pub(crate) fn projection(p: &mut Parser) -> Result<(bool, Fields), ParseError> {
     p.expect_word("SELECT")?;
     let distinct = p.is_word("DISTINCT");
     if distinct {
         p.advance();
     }
-    let fields = if *p.peek() == Token::Star {
+    if *p.peek() == Token::Star {
         p.advance();
-        Fields::All
-    } else {
-        let mut names = vec![name(p, "'*' or a field")?];
-        while *p.peek() == Token::Comma {
-            p.advance();
-            names.push(name(p, "a field")?);
-        }
-        Fields::Named(names)
-    };
-    let condition = if p.is_word("WHERE") {
+        return Ok((distinct, Fields::All));
+    }
+    let mut names = vec![name(p, "'*' or a field")?];
+    while *p.peek() == Token::Comma {
         p.advance();
-        Some(condition(p)?)
-    } else {
-        None
-    };
-    Ok(Select {
-        distinct,
-        fields,
-        condition,
-    })
+        names.push(name(p, "a field")?);
+    }
+    Ok((distinct, Fields::Named(names)))
 }
 
-fn name(p: &mut Parser, expected: &str) -> Result<String, ParseError> {
+/// `[WHERE condition]`.
+pub(crate) fn where_clause(p: &mut Parser) -> Result<Option<Condition>, ParseError> {
+    if !p.is_word("WHERE") {
+        return Ok(None);
+    }
+    p.advance();
+    condition(p).map(Some)
+}
+
+pub(crate) fn name(p: &mut Parser, expected: &str) -> Result<String, ParseError> {
     match p.peek() {
         Token::Word(w) if !RESERVED.contains(&w.as_str()) => {
             let w = w.clone();
@@ -494,7 +525,7 @@ fn literal(p: &mut Parser) -> Result<Datum, ParseError> {
     Ok(datum)
 }
 
-fn insert(p: &mut Parser) -> Result<Insert, ParseError> {
+pub(crate) fn insert(p: &mut Parser) -> Result<Insert, ParseError> {
     p.expect_word("INSERT")?;
     p.expect_word("INTO")?;
     let table = name(p, "a table")?;
@@ -515,20 +546,15 @@ fn insert(p: &mut Parser) -> Result<Insert, ParseError> {
     Ok(Insert { table, values })
 }
 
-fn delete(p: &mut Parser) -> Result<Delete, ParseError> {
+pub(crate) fn delete(p: &mut Parser) -> Result<Delete, ParseError> {
     p.expect_word("DELETE")?;
     p.expect_word("FROM")?;
     let table = name(p, "a table")?;
-    let condition = if p.is_word("WHERE") {
-        p.advance();
-        Some(condition(p)?)
-    } else {
-        None
-    };
+    let condition = where_clause(p)?;
     Ok(Delete { table, condition })
 }
 
-fn update(p: &mut Parser) -> Result<Update, ParseError> {
+pub(crate) fn update(p: &mut Parser) -> Result<Update, ParseError> {
     p.expect_word("UPDATE")?;
     let table = name(p, "a table")?;
     p.expect_word("SET")?;
@@ -537,12 +563,7 @@ fn update(p: &mut Parser) -> Result<Update, ParseError> {
         p.advance();
         assignments.push(assignment(p)?);
     }
-    let condition = if p.is_word("WHERE") {
-        p.advance();
-        Some(condition(p)?)
-    } else {
-        None
-    };
+    let condition = where_clause(p)?;
     Ok(Update {
         table,
         assignments,
@@ -572,6 +593,9 @@ fn assignment(p: &mut Parser) -> Result<Assignment, ParseError> {
     };
     Ok(Assignment { field, value })
 }
+
+/// How a full scan reads a store with one table.
+const WHOLE_STORE: &str = "fold: every row";
 
 /// A tree of operators over rows of [`Datum`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -682,11 +706,123 @@ pub struct Rows {
     pub visited: usize,
 }
 
+/// Where a table's rows are kept. A store with one table keeps each row
+/// under its key. A store with several keeps each under the composite key
+/// `(id, key)`, so a table's rows are one range of keys.
+#[derive(Clone, Copy)]
+pub struct Extent<'a> {
+    pub store: &'a Engine,
+    pub table: Option<i64>,
+}
+
+impl<'a> Extent<'a> {
+    /// The whole store, one row per key.
+    pub fn whole(store: &'a Engine) -> Self {
+        Extent { store, table: None }
+    }
+
+    /// The rows of table `id`.
+    pub fn table(store: &'a Engine, id: i64) -> Self {
+        Extent {
+            store,
+            table: Some(id),
+        }
+    }
+
+    /// The store's key for the row with key `key`.
+    pub fn key(&self, key: &str) -> Vec<u8> {
+        match self.table {
+            None => key
+                .as_bytes()
+                .to_vec(),
+            Some(id) => encode_key(&[Datum::Integer(id), Datum::Text(key.to_string())]),
+        }
+    }
+
+    /// A stored record as a row of `schema`.
+    fn row(&self, schema: &Schema, key: &[u8], value: &[u8]) -> Result<Vec<Datum>, Error> {
+        let Some(id) = self.table else {
+            return schema.row(key, value);
+        };
+        match decode_key(key)
+            .ok()
+            .as_deref()
+        {
+            Some([Datum::Integer(t), Datum::Text(k)]) if *t == id => {
+                schema.row(k.as_bytes(), value)
+            }
+            _ => Err(Error::BadRecord {
+                key: String::from_utf8_lossy(key).into_owned(),
+                why: format!("the key isn't a row of table {id}"),
+            }),
+        }
+    }
+
+    /// Every row, in key order if the keydir is sorted. `visited` counts the
+    /// records read, which in a hashed store are all of them.
+    fn each(
+        &self,
+        schema: &Schema,
+        visited: &mut usize,
+        emit: &mut dyn FnMut(Vec<Datum>),
+    ) -> Result<(), Error> {
+        let prefix = self
+            .table
+            .map(|id| encode_key(&[Datum::Integer(id)]));
+        if let (Some(prefix), KeyOrder::Sorted) = (
+            &prefix,
+            self.store
+                .key_order(),
+        ) {
+            let (start, end) = prefix_range(prefix);
+            let range = self
+                .store
+                .scan(
+                    start
+                        .as_ref()
+                        .map(Vec::as_slice),
+                    end.as_ref()
+                        .map(Vec::as_slice),
+                )?;
+            for (key, value) in range {
+                *visited += 1;
+                emit(self.row(schema, &key, &value)?);
+            }
+            return Ok(());
+        }
+        let mut failed = None;
+        self.store
+            .fold(
+                |key, value, ()| {
+                    *visited += 1;
+                    let ours = prefix
+                        .as_ref()
+                        .is_none_or(|p| key.starts_with(p));
+                    if failed.is_none() && ours {
+                        match self.row(schema, key, value) {
+                            Ok(row) => emit(row),
+                            Err(e) => failed = Some(e),
+                        }
+                    }
+                },
+                (),
+            )?;
+        failed.map_or(Ok(()), Err)
+    }
+}
+
 /// Run `plan` against `store`.
 pub fn execute(plan: &Plan, schema: &Schema, store: &Engine) -> Result<Rows, Error> {
+    execute_in(plan, schema, Extent::whole(store))
+}
+
+/// Run `plan` against the rows in `extent`.
+pub fn execute_in(plan: &Plan, schema: &Schema, extent: Extent) -> Result<Rows, Error> {
     let mut rows = Vec::new();
     let mut visited = 0;
-    run(plan, schema, store, &mut visited, &mut |row| rows.push(row))?;
+    run(plan, schema, extent, &mut visited, &mut |row| {
+        rows.push(row)
+    })?;
     Ok(Rows {
         columns: plan.columns(schema),
         rows,
@@ -697,53 +833,44 @@ pub fn execute(plan: &Plan, schema: &Schema, store: &Engine) -> Result<Rows, Err
 fn run(
     plan: &Plan,
     schema: &Schema,
-    store: &Engine,
+    extent: Extent,
     visited: &mut usize,
     emit: &mut dyn FnMut(Vec<Datum>),
 ) -> Result<(), Error> {
     match plan {
-        Plan::FullScan => {
-            let mut failed = None;
-            store.fold(
-                |key, value, ()| {
-                    *visited += 1;
-                    if failed.is_none() {
-                        match schema.row(key, value) {
-                            Ok(row) => emit(row),
-                            Err(e) => failed = Some(e),
-                        }
-                    }
-                },
-                (),
-            )?;
-            failed.map_or(Ok(()), Err)
-        }
+        Plan::FullScan => extent.each(schema, visited, emit),
         Plan::Get(key) => {
-            if let Some(value) = store.get(key.as_bytes())? {
+            let key = extent.key(key);
+            if let Some(value) = extent
+                .store
+                .get(&key)?
+            {
                 *visited += 1;
-                emit(schema.row(key.as_bytes(), &value)?);
+                emit(extent.row(schema, &key, &value)?);
             }
             Ok(())
         }
         Plan::RangeScan(low, high) => {
-            let range = store.scan(
-                Bound::Included(low.as_bytes()),
-                Bound::Included(high.as_bytes()),
-            )?;
+            let range = extent
+                .store
+                .scan(
+                    Bound::Included(&extent.key(low)),
+                    Bound::Included(&extent.key(high)),
+                )?;
             for (key, value) in range {
                 *visited += 1;
-                emit(schema.row(&key, &value)?);
+                emit(extent.row(schema, &key, &value)?);
             }
             Ok(())
         }
         Plan::Filter {
             index, test, input, ..
-        } => run(input, schema, store, visited, &mut |row| {
+        } => run(input, schema, extent, visited, &mut |row| {
             if test.holds_for(&row[*index]) {
                 emit(row);
             }
         }),
-        Plan::Project { indices, input, .. } => run(input, schema, store, visited, &mut |row| {
+        Plan::Project { indices, input, .. } => run(input, schema, extent, visited, &mut |row| {
             emit(
                 indices
                     .iter()
@@ -753,7 +880,7 @@ fn run(
         }),
         Plan::Distinct(input) => {
             let mut seen = HashSet::new();
-            run(input, schema, store, visited, &mut |row| {
+            run(input, schema, extent, visited, &mut |row| {
                 if seen.insert(row.clone()) {
                     emit(row);
                 }
@@ -787,10 +914,16 @@ impl Plan {
         }
     }
 
-    fn explain(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+    /// `full_scan` says how the rows of a full scan are read.
+    pub(crate) fn explain(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        depth: usize,
+        full_scan: &str,
+    ) -> fmt::Result {
         let indent = "  ".repeat(depth);
         match self {
-            Plan::FullScan => writeln!(f, "{indent}FullScan (fold: every row)"),
+            Plan::FullScan => writeln!(f, "{indent}FullScan ({full_scan})"),
             Plan::Get(key) => {
                 writeln!(
                     f,
@@ -816,15 +949,15 @@ impl Plan {
                         Sql(high)
                     )?,
                 }
-                input.explain(f, depth + 1)
+                input.explain(f, depth + 1, full_scan)
             }
             Plan::Project { names, input, .. } => {
                 writeln!(f, "{indent}Project {}", names.join(", "))?;
-                input.explain(f, depth + 1)
+                input.explain(f, depth + 1, full_scan)
             }
             Plan::Distinct(input) => {
                 writeln!(f, "{indent}Distinct")?;
-                input.explain(f, depth + 1)
+                input.explain(f, depth + 1, full_scan)
             }
         }
     }
@@ -833,26 +966,32 @@ impl Plan {
 /// The plan as an indented tree, root first.
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.explain(f, 0)
+        self.explain(f, 0, WHOLE_STORE)
+    }
+}
+
+/// Fail unless `table` is the store, the one table of a store without a
+/// catalog.
+fn the_store(table: &str) -> Result<(), Error> {
+    if table.eq_ignore_ascii_case("store") {
+        Ok(())
+    } else {
+        Err(Error::NoSuchTable(table.to_ascii_lowercase()))
     }
 }
 
 /// Check `insert` against the schema, and split it into the key and the
 /// bytes of the value.
 pub fn encode_insert(insert: &Insert, schema: &Schema) -> Result<(Vec<u8>, Vec<u8>), Error> {
-    if !insert
-        .table
-        .eq_ignore_ascii_case("store")
-    {
-        return Err(Error::NoSuchTable(
-            insert
-                .table
-                .to_ascii_lowercase(),
-        ));
-    }
-    if insert
-        .values
-        .len()
+    the_store(&insert.table)?;
+    let (key, value) = encode_values(&insert.values, schema)?;
+    Ok((key.into_bytes(), value))
+}
+
+/// Check a row's values against the schema, and split them into the key
+/// and the bytes of the value.
+pub fn encode_values(values: &[Datum], schema: &Schema) -> Result<(String, Vec<u8>), Error> {
+    if values.len()
         != schema
             .columns
             .len()
@@ -863,50 +1002,46 @@ pub fn encode_insert(insert: &Insert, schema: &Schema) -> Result<(Vec<u8>, Vec<u
                 .iter()
                 .map(|n| n.to_string())
                 .collect(),
-            found: insert
-                .values
-                .len(),
+            found: values.len(),
         });
     }
-    for (index, datum) in insert
-        .values
+    for (index, datum) in values
         .iter()
         .enumerate()
     {
         schema.check(index, datum)?;
     }
-    let Datum::Text(key) = &insert.values[0] else {
+    let Datum::Text(key) = &values[0] else {
         unreachable!("the key's domain is text");
     };
-    Ok((
-        key.clone()
-            .into_bytes(),
-        schema.encode(&insert.values[1..]),
-    ))
+    Ok((key.clone(), schema.encode(&values[1..])))
 }
 
 /// Run an `INSERT`: the row goes in only if its key isn't in the store. The
 /// check and the put are one batch, so no other writer can get in between.
 pub fn insert_row(insert: &Insert, schema: &Schema, store: &Engine) -> Result<(), Error> {
-    let (key, value) = encode_insert(insert, schema)?;
+    the_store(&insert.table)?;
+    insert_in(&insert.values, schema, Extent::whole(store))
+}
+
+/// [`insert_row`], of `values`, into the rows in `extent`.
+pub fn insert_in(values: &[Datum], schema: &Schema, extent: Extent) -> Result<(), Error> {
+    let (key, value) = encode_values(values, schema)?;
+    let stored = extent.key(&key);
     let batch = vec![
         Op::Check {
-            key: key.clone(),
+            key: stored.clone(),
             cond: Cond::Absent,
         },
-        Op::Put {
-            key: key.clone(),
-            value,
-        },
+        Op::Put { key: stored, value },
     ];
-    match store
+    match extent
+        .store
         .write_batch(batch)
         .wait()
     {
         Ok(_) => Ok(()),
-        Err(yabiir::Error::ConditionFailed { .. }) => Err(Error::DuplicateKey(
-            String::from_utf8_lossy(&key).into_owned(),
-        )),
+        Err(yabiir::Error::ConditionFailed { .. }) => Err(Error::DuplicateKey(key)),
         Err(e) => Err(e.into()),
     }
 }
@@ -914,22 +1049,26 @@ pub fn insert_row(insert: &Insert, schema: &Schema, store: &Engine) -> Result<()
 /// Decide which rows a `DELETE` removes: the plan of the `SELECT *` with the
 /// same condition.
 pub fn plan_delete(delete: &Delete, schema: &Schema, order: KeyOrder) -> Result<Plan, Error> {
-    if !delete
-        .table
-        .eq_ignore_ascii_case("store")
-    {
-        return Err(Error::NoSuchTable(
-            delete
-                .table
-                .to_ascii_lowercase(),
-        ));
-    }
+    the_store(&delete.table)?;
+    plan_where(
+        delete
+            .condition
+            .as_ref(),
+        schema,
+        order,
+    )
+}
+
+/// The plan of `SELECT *` with `condition`: the rows a write changes.
+pub fn plan_where(
+    condition: Option<&Condition>,
+    schema: &Schema,
+    order: KeyOrder,
+) -> Result<Plan, Error> {
     let select = Select {
         distinct: false,
         fields: Fields::All,
-        condition: delete
-            .condition
-            .clone(),
+        condition: condition.cloned(),
     };
     plan(&select, schema, order)
 }
@@ -964,9 +1103,15 @@ pub(crate) fn back_off(attempt: usize) {
 /// every row goes or none does, and a row that changed in between stops the
 /// batch, which starts over. A row that starts to match after the scan stays.
 pub fn delete_rows(plan: &Plan, schema: &Schema, store: &Engine) -> Result<Deleted, Error> {
+    delete_in(plan, schema, Extent::whole(store))
+}
+
+/// [`delete_rows`], from the rows in `extent`.
+pub fn delete_in(plan: &Plan, schema: &Schema, extent: Extent) -> Result<Deleted, Error> {
+    let store = extent.store;
     let mut visited = 0;
     for attempt in 0..WRITE_ATTEMPTS {
-        let found = execute(plan, schema, store)?;
+        let found = execute_in(plan, schema, extent)?;
         visited += found.visited;
         let mut batch = Vec::with_capacity(
             2 * found
@@ -977,16 +1122,16 @@ pub fn delete_rows(plan: &Plan, schema: &Schema, store: &Engine) -> Result<Delet
             let Datum::Text(key) = &row[0] else {
                 unreachable!("the key's domain is text");
             };
-            let key = key.as_bytes();
-            let Some(current) = store.get_versioned(key)? else {
+            let key = extent.key(key);
+            let Some(current) = store.get_versioned(&key)? else {
                 continue;
             };
-            if plan.still_selects(&schema.row(key, &current.value)?) {
+            if plan.still_selects(&extent.row(schema, &key, &current.value)?) {
                 batch.push(Op::Check {
-                    key: key.to_vec(),
+                    key: key.clone(),
                     cond: Cond::Version(current.version),
                 });
-                batch.push(Op::Delete { key: key.to_vec() });
+                batch.push(Op::Delete { key });
             }
         }
         let rows = batch.len() / 2;
@@ -1053,25 +1198,34 @@ impl fmt::Display for UpdatePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Update {} (one batch)", self.label)?;
         self.selection
-            .explain(f, 1)
+            .explain(f, 1, WHOLE_STORE)
     }
 }
 
 /// Check an `UPDATE` against the schema, and plan it.
 pub fn plan_update(update: &Update, schema: &Schema, order: KeyOrder) -> Result<UpdatePlan, Error> {
-    if !update
-        .table
-        .eq_ignore_ascii_case("store")
-    {
-        return Err(Error::NoSuchTable(
-            update
-                .table
-                .to_ascii_lowercase(),
-        ));
-    }
+    the_store(&update.table)?;
+    plan_assignments(
+        &update.assignments,
+        update
+            .condition
+            .as_ref(),
+        schema,
+        order,
+    )
+}
+
+/// Check `assignments` against the schema, and plan them on the rows that
+/// pass `condition`.
+pub fn plan_assignments(
+    assignments: &[Assignment],
+    condition: Option<&Condition>,
+    schema: &Schema,
+    order: KeyOrder,
+) -> Result<UpdatePlan, Error> {
     let mut sets: Vec<(usize, Compute)> = Vec::new();
     let mut labels = Vec::new();
-    for assignment in &update.assignments {
+    for assignment in assignments {
         let index = schema.index_of(&assignment.field)?;
         let name = &schema.columns[index].0;
         if sets
@@ -1104,15 +1258,8 @@ pub fn plan_update(update: &Update, schema: &Schema, order: KeyOrder) -> Result<
         };
         sets.push((index, compute));
     }
-    let select = Select {
-        distinct: false,
-        fields: Fields::All,
-        condition: update
-            .condition
-            .clone(),
-    };
     Ok(UpdatePlan {
-        selection: plan(&select, schema, order)?,
+        selection: plan_where(condition, schema, order)?,
         sets,
         label: labels.join(", "),
     })
@@ -1133,9 +1280,15 @@ pub struct Updated {
 /// changed in between, nothing is written and the statement starts over. A
 /// new key is a delete and an insert, and it must not be taken.
 pub fn update_rows(plan: &UpdatePlan, schema: &Schema, store: &Engine) -> Result<Updated, Error> {
+    update_in(plan, schema, Extent::whole(store))
+}
+
+/// [`update_rows`], on the rows in `extent`.
+pub fn update_in(plan: &UpdatePlan, schema: &Schema, extent: Extent) -> Result<Updated, Error> {
+    let store = extent.store;
     let mut visited = 0;
     for retries in 0..WRITE_ATTEMPTS {
-        let found = execute(&plan.selection, schema, store)?;
+        let found = execute_in(&plan.selection, schema, extent)?;
         visited += found.visited;
         let mut batch = Vec::new();
         let mut rows = 0;
@@ -1144,11 +1297,11 @@ pub fn update_rows(plan: &UpdatePlan, schema: &Schema, store: &Engine) -> Result
             let Datum::Text(key) = &row[0] else {
                 unreachable!("the key's domain is text");
             };
-            let key = key.as_bytes();
-            let Some(current) = store.get_versioned(key)? else {
+            let key = extent.key(key);
+            let Some(current) = store.get_versioned(&key)? else {
                 continue;
             };
-            let old = schema.row(key, &current.value)?;
+            let old = extent.row(schema, &key, &current.value)?;
             if !plan
                 .selection
                 .still_selects(&old)
@@ -1160,24 +1313,21 @@ pub fn update_rows(plan: &UpdatePlan, schema: &Schema, store: &Engine) -> Result
                 unreachable!("the key's domain is text");
             };
             rows += 1;
+            let new_stored = extent.key(new_key);
             batch.push(Op::Check {
-                key: key.to_vec(),
+                key: key.clone(),
                 cond: Cond::Version(current.version),
             });
-            if new_key.as_bytes() != key {
+            if new_stored != key {
                 moved_to = Some(new_key.clone());
                 batch.push(Op::Check {
-                    key: new_key
-                        .clone()
-                        .into_bytes(),
+                    key: new_stored.clone(),
                     cond: Cond::Absent,
                 });
-                batch.push(Op::Delete { key: key.to_vec() });
+                batch.push(Op::Delete { key });
             }
             batch.push(Op::Put {
-                key: new_key
-                    .clone()
-                    .into_bytes(),
+                key: new_stored,
                 value: schema.encode(&new[1..]),
             });
         }

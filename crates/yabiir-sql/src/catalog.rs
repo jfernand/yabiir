@@ -1,0 +1,1052 @@
+//! Several tables in one store, and the catalog that describes them: one more
+//! table, `tables`, with id 0.
+//!
+//! ```text
+//! statement := create | query | insert | delete | update
+//! create    := CREATE TABLE name '(' attribute { ',' attribute } ')'
+//! attribute := name TEXT | name INTEGER
+//! query     := select [ (UNION | INTERSECT | EXCEPT) select ]
+//! select    := SELECT [DISTINCT] fields FROM name [WHERE condition]
+//! ```
+//!
+//! The other statements are those of [`table`](crate::table), naming a table
+//! of the catalog. Every table has the attribute `key` first, in the domain
+//! of text, and `CREATE TABLE` lists the others.
+//!
+//! A row is stored at `(table id, key)`. The next unused id is stored at
+//! `(-1, 'next_id')`, outside every table.
+
+use std::cmp::Ordering;
+use std::fmt;
+
+use yabiir::{Bitcask, Cond, Engine, KeyOrder, Op};
+
+use crate::parse::{ParseError, Parser, Token, tokenize};
+use crate::table::{
+    self, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Insert, Plan, Rows, Schema,
+    Select, Update, UpdatePlan, Updated, WRITE_ATTEMPTS, back_off,
+};
+
+/// The catalog's own table.
+pub const CATALOG: &str = "tables";
+const CATALOG_ID: i64 = 0;
+const COUNTER_ID: i64 = -1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Statement {
+    Create(Create),
+    Query(Query),
+    Insert(Insert),
+    Delete(Delete),
+    Update(Update),
+}
+
+/// `CREATE TABLE name (attributes)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Create {
+    pub table: String,
+    pub attributes: Vec<(String, Domain)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct From {
+    pub table: String,
+    pub select: Select,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Query {
+    pub left: From,
+    pub right: Option<(SetOp, From)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
+/// Parse one statement.
+pub fn parse(text: &str) -> Result<Statement, ParseError> {
+    let mut p = Parser {
+        tokens: tokenize(text)?,
+        next: 0,
+    };
+    let statement = if p.is_word("CREATE") {
+        Statement::Create(create(&mut p)?)
+    } else if p.is_word("SELECT") {
+        Statement::Query(query(&mut p)?)
+    } else if p.is_word("INSERT") {
+        Statement::Insert(table::insert(&mut p)?)
+    } else if p.is_word("DELETE") {
+        Statement::Delete(table::delete(&mut p)?)
+    } else if p.is_word("UPDATE") {
+        Statement::Update(table::update(&mut p)?)
+    } else {
+        return Err(p.error("CREATE, SELECT, INSERT, DELETE or UPDATE"));
+    };
+    end(&p)?;
+    Ok(statement)
+}
+
+fn end(p: &Parser) -> Result<(), ParseError> {
+    if *p.peek() == Token::End {
+        Ok(())
+    } else {
+        Err(p.error("the end"))
+    }
+}
+
+fn create(p: &mut Parser) -> Result<Create, ParseError> {
+    p.expect_word("CREATE")?;
+    p.expect_word("TABLE")?;
+    let table = table::name(p, "a table")?.to_ascii_lowercase();
+    if *p.peek() != Token::LeftParen {
+        return Err(p.error("'('"));
+    }
+    p.advance();
+    let attributes = attributes(p)?;
+    if *p.peek() != Token::RightParen {
+        return Err(p.error("',' or ')'"));
+    }
+    p.advance();
+    Ok(Create { table, attributes })
+}
+
+fn attributes(p: &mut Parser) -> Result<Vec<(String, Domain)>, ParseError> {
+    let mut out = vec![attribute(p)?];
+    while *p.peek() == Token::Comma {
+        p.advance();
+        out.push(attribute(p)?);
+    }
+    Ok(out)
+}
+
+fn attribute(p: &mut Parser) -> Result<(String, Domain), ParseError> {
+    let name = table::name(p, "an attribute")?.to_ascii_lowercase();
+    let domain = if p.is_word("TEXT") {
+        Domain::Text
+    } else if p.is_word("INTEGER") {
+        Domain::Integer
+    } else {
+        return Err(p.error("TEXT or INTEGER"));
+    };
+    p.advance();
+    Ok((name, domain))
+}
+
+fn query(p: &mut Parser) -> Result<Query, ParseError> {
+    let left = from(p)?;
+    let op = if p.is_word("UNION") {
+        SetOp::Union
+    } else if p.is_word("INTERSECT") {
+        SetOp::Intersect
+    } else if p.is_word("EXCEPT") {
+        SetOp::Except
+    } else {
+        return Ok(Query { left, right: None });
+    };
+    p.advance();
+    let right = Some((op, from(p)?));
+    Ok(Query { left, right })
+}
+
+fn from(p: &mut Parser) -> Result<From, ParseError> {
+    let (distinct, fields) = table::projection(p)?;
+    p.expect_word("FROM")?;
+    let table = table::name(p, "a table")?;
+    Ok(From {
+        table,
+        select: Select {
+            distinct,
+            fields,
+            condition: table::where_clause(p)?,
+        },
+    })
+}
+
+/// A table the catalog describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    pub name: String,
+    pub id: i64,
+    pub schema: Schema,
+}
+
+/// A store that holds tables.
+pub struct Database<'a> {
+    store: &'a Engine,
+}
+
+/// What a statement did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Created(Table),
+    Inserted,
+    Deleted(Deleted),
+    Updated(Updated),
+    Rows(Rows),
+}
+
+/// The schema of the catalog, which can't be read from the catalog.
+fn catalog_table() -> Table {
+    Table {
+        name: CATALOG.into(),
+        id: CATALOG_ID,
+        schema: Schema::new(&[("id", Domain::Integer), ("attributes", Domain::Text)]),
+    }
+}
+
+fn describe(attributes: &[(String, Domain)]) -> String {
+    let parts: Vec<String> = attributes
+        .iter()
+        .map(|(name, domain)| match domain {
+            Domain::Text => format!("{name} text"),
+            Domain::Integer => format!("{name} integer"),
+        })
+        .collect();
+    parts.join(", ")
+}
+
+/// The schema with these attributes after `key`.
+fn schema_of(attributes: &[(String, Domain)]) -> Result<Schema, Error> {
+    for (i, (name, _)) in attributes
+        .iter()
+        .enumerate()
+    {
+        let before = &attributes[..i];
+        if name == "key"
+            || before
+                .iter()
+                .any(|(b, _)| b == name)
+        {
+            return Err(Error::RepeatedAttribute(name.clone()));
+        }
+    }
+    let list: Vec<(&str, Domain)> = attributes
+        .iter()
+        .map(|(name, domain)| (name.as_str(), *domain))
+        .collect();
+    Ok(Schema::new(&list))
+}
+
+impl<'a> Database<'a> {
+    /// The tables in `store`. An empty store gets a catalog with one row,
+    /// its own.
+    pub fn open(store: &'a Engine) -> Result<Self, Error> {
+        let db = Database { store };
+        let tables = catalog_table();
+        let counter = db.counter_key();
+        if store
+            .get(&counter)?
+            .is_some()
+        {
+            return Ok(db);
+        }
+        let batch = vec![
+            Op::Check {
+                key: counter.clone(),
+                cond: Cond::Absent,
+            },
+            db.catalog_row(&tables)?,
+            Op::Put {
+                key: counter,
+                value: 1i64
+                    .to_le_bytes()
+                    .to_vec(),
+            },
+        ];
+        match store
+            .write_batch(batch)
+            .wait()
+        {
+            // Another opener wrote it first.
+            Ok(_) | Err(yabiir::Error::ConditionFailed { .. }) => Ok(db),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn counter_key(&self) -> Vec<u8> {
+        Extent::table(self.store, COUNTER_ID).key("next_id")
+    }
+
+    fn catalog_key(&self, name: &str) -> Vec<u8> {
+        Extent::table(self.store, CATALOG_ID).key(name)
+    }
+
+    /// The put that records `table`.
+    fn catalog_row(&self, table: &Table) -> Result<Op, Error> {
+        let values = [
+            Datum::Text(
+                table
+                    .name
+                    .clone(),
+            ),
+            Datum::Integer(table.id),
+            Datum::Text(describe(
+                &table
+                    .schema
+                    .columns[1..],
+            )),
+        ];
+        let (key, value) = table::encode_values(&values, &catalog_table().schema)?;
+        Ok(Op::Put {
+            key: self.catalog_key(&key),
+            value,
+        })
+    }
+
+    /// Look a table up in the catalog: one `get`.
+    pub fn table(&self, name: &str) -> Result<Table, Error> {
+        let name = name.to_ascii_lowercase();
+        if name == CATALOG {
+            return Ok(catalog_table());
+        }
+        let Some(value) = self
+            .store
+            .get(&self.catalog_key(&name))?
+        else {
+            return Err(Error::UnknownTable(name));
+        };
+        let bad = |why: String| Error::BadRecord {
+            key: name.clone(),
+            why,
+        };
+        let row = catalog_table()
+            .schema
+            .decode(&value)
+            .map_err(bad)?;
+        let [Datum::Integer(id), Datum::Text(text)] = row.as_slice() else {
+            unreachable!("decode checks the domains");
+        };
+        let mut p = Parser {
+            tokens: tokenize(text)?,
+            next: 0,
+        };
+        let attributes = attributes(&mut p)?;
+        end(&p)?;
+        Ok(Table {
+            id: *id,
+            schema: schema_of(&attributes)?,
+            name,
+        })
+    }
+
+    /// Record a new table. One batch checks that the name is free and that
+    /// the counter is the one the id came from, then writes the catalog's row
+    /// and the next id.
+    pub fn create(&self, create: &Create) -> Result<Table, Error> {
+        let schema = schema_of(&create.attributes)?;
+        if create.table == CATALOG {
+            return Err(Error::TableExists(CATALOG.into()));
+        }
+        let counter = self.counter_key();
+        for attempt in 0..WRITE_ATTEMPTS {
+            let bad = || Error::BadRecord {
+                key: "next_id".into(),
+                why: "it isn't an 8-byte integer".into(),
+            };
+            let current = self
+                .store
+                .get_versioned(&counter)?
+                .ok_or_else(bad)?;
+            let id = i64::from_le_bytes(
+                current
+                    .value
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| bad())?,
+            );
+            let table = Table {
+                name: create
+                    .table
+                    .clone(),
+                id,
+                schema: schema.clone(),
+            };
+            let batch = vec![
+                Op::Check {
+                    key: self.catalog_key(&create.table),
+                    cond: Cond::Absent,
+                },
+                Op::Check {
+                    key: counter.clone(),
+                    cond: Cond::Version(current.version),
+                },
+                self.catalog_row(&table)?,
+                Op::Put {
+                    key: counter.clone(),
+                    value: (id + 1)
+                        .to_le_bytes()
+                        .to_vec(),
+                },
+            ];
+            match self
+                .store
+                .write_batch(batch)
+                .wait()
+            {
+                Ok(_) => return Ok(table),
+                Err(yabiir::Error::ConditionFailed { index: 0 }) => {
+                    return Err(Error::TableExists(table.name));
+                }
+                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+    }
+
+    /// Look up a table that a statement writes.
+    fn writable(&self, name: &str) -> Result<Table, Error> {
+        if name.eq_ignore_ascii_case(CATALOG) {
+            return Err(Error::ReadOnlyTable(CATALOG.into()));
+        }
+        self.table(name)
+    }
+
+    fn extent(&self, table: &Table) -> Extent<'a> {
+        Extent::table(self.store, table.id)
+    }
+
+    fn leaf(&self, from: &From) -> Result<Leaf, Error> {
+        let table = self.table(&from.table)?;
+        let plan = table::plan(
+            &from.select,
+            &table.schema,
+            self.store
+                .key_order(),
+        )?;
+        let full_scan = match self
+            .store
+            .key_order()
+        {
+            KeyOrder::Sorted => "scan: the table's keys",
+            KeyOrder::Hashed => "fold: every row of every table",
+        };
+        Ok(Leaf {
+            table,
+            plan,
+            full_scan,
+        })
+    }
+
+    /// Plan a query: resolve its tables, and check that the sides of a set
+    /// operator have the same number of attributes, in the same domains.
+    pub fn plan(&self, query: &Query) -> Result<QueryPlan, Error> {
+        let left = self.leaf(&query.left)?;
+        let Some((op, right)) = &query.right else {
+            return Ok(QueryPlan::One(left));
+        };
+        let right_leaf = self.leaf(right)?;
+        let (l, r) = (
+            left.attributes(
+                &query
+                    .left
+                    .select,
+            )?,
+            right_leaf.attributes(&right.select)?,
+        );
+        if !l
+            .iter()
+            .map(|(_, d)| d)
+            .eq(r
+                .iter()
+                .map(|(_, d)| d))
+        {
+            return Err(Error::NotUnionCompatible {
+                left: describe(&l),
+                right: describe(&r),
+            });
+        }
+        let sorted_store = self
+            .store
+            .key_order()
+            == KeyOrder::Sorted;
+        let side = |leaf: Leaf| Side {
+            sort: !(sorted_store && in_key_order(&leaf.plan)),
+            leaf,
+        };
+        Ok(QueryPlan::Set {
+            op: *op,
+            left: side(left),
+            right: side(right_leaf),
+        })
+    }
+
+    fn run_leaf(&self, leaf: &Leaf) -> Result<Rows, Error> {
+        table::execute_in(
+            &leaf.plan,
+            &leaf
+                .table
+                .schema,
+            self.extent(&leaf.table),
+        )
+    }
+
+    /// A side's rows as a set: in order, each once.
+    fn run_side(&self, side: &Side) -> Result<Rows, Error> {
+        let mut found = self.run_leaf(&side.leaf)?;
+        if side.sort {
+            found
+                .rows
+                .sort();
+        }
+        found
+            .rows
+            .dedup();
+        Ok(found)
+    }
+
+    pub fn execute(&self, plan: &QueryPlan) -> Result<Rows, Error> {
+        match plan {
+            QueryPlan::One(leaf) => self.run_leaf(leaf),
+            QueryPlan::Set { op, left, right } => {
+                let left = self.run_side(left)?;
+                let right = self.run_side(right)?;
+                Ok(Rows {
+                    columns: left.columns,
+                    visited: left.visited + right.visited,
+                    rows: merge(*op, left.rows, right.rows),
+                })
+            }
+        }
+    }
+
+    pub fn plan_delete(&self, delete: &Delete) -> Result<(Table, Plan), Error> {
+        let table = self.writable(&delete.table)?;
+        let plan = table::plan_where(
+            delete
+                .condition
+                .as_ref(),
+            &table.schema,
+            self.store
+                .key_order(),
+        )?;
+        Ok((table, plan))
+    }
+
+    pub fn plan_update(&self, update: &Update) -> Result<(Table, UpdatePlan), Error> {
+        let table = self.writable(&update.table)?;
+        let plan = table::plan_assignments(
+            &update.assignments,
+            update
+                .condition
+                .as_ref(),
+            &table.schema,
+            self.store
+                .key_order(),
+        )?;
+        Ok((table, plan))
+    }
+
+    /// Run one statement.
+    pub fn run(&self, statement: &Statement) -> Result<Outcome, Error> {
+        Ok(match statement {
+            Statement::Create(c) => Outcome::Created(self.create(c)?),
+            Statement::Query(q) => Outcome::Rows(self.execute(&self.plan(q)?)?),
+            Statement::Insert(i) => {
+                let table = self.writable(&i.table)?;
+                table::insert_in(&i.values, &table.schema, self.extent(&table))?;
+                Outcome::Inserted
+            }
+            Statement::Delete(d) => {
+                let (table, plan) = self.plan_delete(d)?;
+                Outcome::Deleted(table::delete_in(&plan, &table.schema, self.extent(&table))?)
+            }
+            Statement::Update(u) => {
+                let (table, plan) = self.plan_update(u)?;
+                Outcome::Updated(table::update_in(&plan, &table.schema, self.extent(&table))?)
+            }
+        })
+    }
+}
+
+/// A plan over one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leaf {
+    table: Table,
+    plan: Plan,
+    full_scan: &'static str,
+}
+
+impl Leaf {
+    /// The attributes of the answer to `select`, with their domains.
+    fn attributes(&self, select: &Select) -> Result<Vec<(String, Domain)>, Error> {
+        let columns = &self
+            .table
+            .schema
+            .columns;
+        match &select.fields {
+            Fields::All => Ok(columns.clone()),
+            Fields::Named(names) => names
+                .iter()
+                .map(|n| {
+                    Ok(columns[self
+                        .table
+                        .schema
+                        .index_of(n)?]
+                    .clone())
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One side of a set operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Side {
+    leaf: Leaf,
+    /// Its rows don't arrive in order.
+    sort: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryPlan {
+    One(Leaf),
+    Set { op: SetOp, left: Side, right: Side },
+}
+
+/// Whether the rows of `plan`, over a sorted store, come out in order. The
+/// leaves give key order, and a key appears once, so an answer that starts
+/// with the key is in order as a whole.
+fn in_key_order(plan: &Plan) -> bool {
+    match plan {
+        Plan::FullScan | Plan::Get(_) | Plan::RangeScan(..) => true,
+        Plan::Filter { input, .. } | Plan::Distinct(input) => in_key_order(input),
+        Plan::Project { indices, input, .. } => indices.first() == Some(&0) && in_key_order(input),
+    }
+}
+
+/// Combine two sets in one pass. Both are in order and hold each row once.
+fn merge(op: SetOp, left: Vec<Vec<Datum>>, right: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> {
+    let (only_left, both, only_right) = match op {
+        SetOp::Union => (true, true, true),
+        SetOp::Intersect => (false, true, false),
+        SetOp::Except => (true, false, false),
+    };
+    let mut out = Vec::new();
+    let mut left = left
+        .into_iter()
+        .peekable();
+    let mut right = right
+        .into_iter()
+        .peekable();
+    loop {
+        let order = match (left.peek(), right.peek()) {
+            (Some(l), Some(r)) => l.cmp(r),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return out,
+        };
+        let (row, keep) = match order {
+            Ordering::Less => (left.next(), only_left),
+            Ordering::Greater => (right.next(), only_right),
+            Ordering::Equal => {
+                right.next();
+                (left.next(), both)
+            }
+        };
+        if keep {
+            out.extend(row);
+        }
+    }
+}
+
+/// The plan as an indented tree, root first.
+impl fmt::Display for QueryPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueryPlan::One(leaf) => leaf.explain(f, 0),
+            QueryPlan::Set { op, left, right } => {
+                writeln!(f, "{op:?} (merge)")?;
+                for side in [left, right] {
+                    if side.sort {
+                        writeln!(f, "  Sort")?;
+                    }
+                    side.leaf
+                        .explain(f, 1 + usize::from(side.sort))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Leaf {
+    fn explain(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        let Table { name, id, .. } = &self.table;
+        let indent = "  ".repeat(depth);
+        writeln!(f, "{indent}From {name} (table {id})")?;
+        self.plan
+            .explain(f, depth + 1, self.full_scan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashSet};
+    use yabiir::Options;
+    use yabiir_testutil::TempDir;
+
+    const ORDERS: [KeyOrder; 2] = [KeyOrder::Hashed, KeyOrder::Sorted];
+
+    fn open(dir: &std::path::Path, key_order: KeyOrder) -> Engine {
+        Engine::open(
+            dir,
+            Options {
+                key_order,
+                ..Options::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn run(db: &Database, text: &str) -> Result<Outcome, Error> {
+        db.run(&parse(text)?)
+    }
+
+    fn rows(db: &Database, text: &str) -> Vec<String> {
+        let Outcome::Rows(found) = run(db, text).unwrap() else {
+            panic!("{text} isn't a query");
+        };
+        let mut out: Vec<String> = found
+            .rows
+            .iter()
+            .map(|row| {
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                cells.join("|")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn fill(db: &Database) {
+        for text in [
+            "CREATE TABLE computers (maker TEXT, year INTEGER)",
+            "CREATE TABLE consoles (maker TEXT, year INTEGER)",
+            "INSERT INTO computers VALUES ('c64', 'commodore', 1982)",
+            "INSERT INTO computers VALUES ('msx', 'ascii', 1983)",
+            "INSERT INTO consoles VALUES ('c64', 'commodore', 1990)",
+            "INSERT INTO consoles VALUES ('nes', 'nintendo', 1983)",
+        ] {
+            run(db, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_catalog_describes_itself_and_survives_a_reopen() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            {
+                let store = open(&dir, order);
+                fill(&Database::open(&store).unwrap());
+                store
+                    .close()
+                    .unwrap();
+            }
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            assert_eq!(
+                rows(&db, "SELECT * FROM tables"),
+                [
+                    "computers|1|maker text, year integer",
+                    "consoles|2|maker text, year integer",
+                    "tables|0|id integer, attributes text",
+                ]
+            );
+            assert_eq!(rows(&db, "SELECT * FROM consoles").len(), 2);
+            let t = db
+                .table("TABLES")
+                .unwrap();
+            assert_eq!(t.schema, catalog_table().schema);
+        }
+    }
+
+    #[test]
+    fn statements_touch_only_their_own_table() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            fill(&db);
+            run(&db, "UPDATE computers SET year = year + 1").unwrap();
+            run(&db, "UPDATE computers SET key = 'cbm64' WHERE key = 'c64'").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key, year FROM computers"),
+                ["cbm64|1983", "msx|1984"]
+            );
+            run(&db, "DELETE FROM computers").unwrap();
+            assert!(rows(&db, "SELECT * FROM computers").is_empty());
+            assert_eq!(
+                rows(&db, "SELECT key, year FROM consoles"),
+                ["c64|1990", "nes|1983"]
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT key FROM consoles WHERE key BETWEEN 'a' AND 'd'"
+                ),
+                ["c64"]
+            );
+        }
+    }
+
+    #[test]
+    fn statements_the_catalog_rejects() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Sorted);
+        let db = Database::open(&store).unwrap();
+        fill(&db);
+        for (text, message) in [
+            ("SELECT * FROM games", "no table named games"),
+            (
+                "CREATE TABLE Computers (a TEXT)",
+                "table computers already exists",
+            ),
+            (
+                "CREATE TABLE tables (a TEXT)",
+                "table tables already exists",
+            ),
+            (
+                "CREATE TABLE t (a TEXT, A INTEGER)",
+                "there is already an attribute a",
+            ),
+            (
+                "CREATE TABLE t (key TEXT)",
+                "there is already an attribute key",
+            ),
+            (
+                "DELETE FROM tables",
+                "tables is written only by CREATE TABLE",
+            ),
+            (
+                "SELECT key FROM computers UNION SELECT year FROM consoles",
+                "the sides have different attributes: (key text) and (year integer)",
+            ),
+            (
+                "INSERT INTO computers VALUES ('x', 1, 2)",
+                "maker must be text; 1 isn't",
+            ),
+        ] {
+            assert_eq!(
+                run(&db, text)
+                    .unwrap_err()
+                    .to_string(),
+                message,
+                "{text}"
+            );
+        }
+        for text in [
+            "SELECT *",
+            "CREATE TABLE t ()",
+            "CREATE TABLE t (a FLOAT)",
+            "SELECT * FROM computers UNION",
+            "SELECT * FROM computers UNION SELECT * FROM consoles UNION SELECT * FROM consoles",
+        ] {
+            assert!(matches!(run(&db, text), Err(Error::Parse(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn concurrent_creates_get_different_ids() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Hashed);
+        let db = Database::open(&store).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let db = &db;
+                s.spawn(move || {
+                    for n in 0..10 {
+                        run(db, &format!("CREATE TABLE t{t}x{n} (a TEXT)")).unwrap();
+                    }
+                });
+            }
+        });
+        let ids: HashSet<i64> = (0..4)
+            .flat_map(|t| (0..10).map(move |n| format!("t{t}x{n}")))
+            .map(|name| {
+                db.table(&name)
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        assert_eq!(ids, (1..=40).collect());
+    }
+
+    #[test]
+    fn one_of_two_creates_of_a_name_wins() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Hashed);
+        let db = Database::open(&store).unwrap();
+        let created: usize = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| usize::from(run(&db, "CREATE TABLE t (a TEXT)").is_ok())))
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| {
+                    t.join()
+                        .unwrap()
+                })
+                .sum()
+        });
+        assert_eq!(created, 1);
+        assert_eq!(
+            db.table("t")
+                .unwrap()
+                .id,
+            1
+        );
+    }
+
+    #[test]
+    fn set_operators_agree_with_sets() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            for (t, step) in [("a", 2), ("b", 3)] {
+                run(&db, &format!("CREATE TABLE {t} (n INTEGER)")).unwrap();
+                for i in (0..60).step_by(step) {
+                    let text = format!("INSERT INTO {t} VALUES ('k{i:02}', {})", i % 7);
+                    run(&db, &text).unwrap();
+                }
+            }
+            for fields in ["*", "key", "n", "n, key"] {
+                let side = |t: &str| -> BTreeSet<Vec<Datum>> {
+                    match run(&db, &format!("SELECT {fields} FROM {t}")).unwrap() {
+                        Outcome::Rows(r) => r
+                            .rows
+                            .into_iter()
+                            .collect(),
+                        _ => unreachable!(),
+                    }
+                };
+                let (a, b) = (side("a"), side("b"));
+                for (op, expected) in [
+                    (
+                        "UNION",
+                        a.union(&b)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    ),
+                    (
+                        "INTERSECT",
+                        a.intersection(&b)
+                            .cloned()
+                            .collect(),
+                    ),
+                    (
+                        "EXCEPT",
+                        a.difference(&b)
+                            .cloned()
+                            .collect(),
+                    ),
+                ] {
+                    let text = format!("SELECT {fields} FROM a {op} SELECT {fields} FROM b");
+                    let Outcome::Rows(found) = run(&db, &text).unwrap() else {
+                        unreachable!()
+                    };
+                    assert_eq!(found.rows, expected, "{text} {order:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_sorted_store_skips_the_sort() {
+        let text = "SELECT key FROM computers EXCEPT SELECT maker FROM consoles";
+        for (order, expected) in [
+            (
+                KeyOrder::Sorted,
+                "Except (merge)\n  From computers (table 1)\n    Project key\n      \
+                 FullScan (scan: the table's keys)\n  Sort\n    From consoles (table 2)\n      \
+                 Project maker\n        FullScan (scan: the table's keys)\n",
+            ),
+            (
+                KeyOrder::Hashed,
+                "Except (merge)\n  Sort\n    From computers (table 1)\n      Project key\n        \
+                 FullScan (fold: every row of every table)\n  Sort\n    From consoles (table 2)\n      \
+                 Project maker\n        FullScan (fold: every row of every table)\n",
+            ),
+        ] {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            fill(&db);
+            let Statement::Query(q) = parse(text).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(
+                db.plan(&q)
+                    .unwrap()
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_crash_leaves_all_of_a_create_or_none() {
+        let dir = TempDir::new();
+        let before;
+        let file = {
+            let store = open(&dir, KeyOrder::Sorted);
+            let db = Database::open(&store).unwrap();
+            store
+                .sync()
+                .unwrap();
+            let file = std::fs::read_dir(&*dir)
+                .unwrap()
+                .map(|e| {
+                    e.unwrap()
+                        .path()
+                })
+                .find(|p| {
+                    p.to_string_lossy()
+                        .ends_with(".bitcask.data")
+                })
+                .unwrap();
+            before = std::fs::metadata(&file)
+                .unwrap()
+                .len();
+            run(&db, "CREATE TABLE t (a TEXT)").unwrap();
+            store
+                .sync()
+                .unwrap();
+            file
+        };
+        let bytes = std::fs::read(&file).unwrap();
+        for cut in before as usize..=bytes.len() {
+            let copy = TempDir::new();
+            std::fs::write(
+                copy.join(
+                    file.file_name()
+                        .unwrap(),
+                ),
+                &bytes[..cut],
+            )
+            .unwrap();
+            let store = open(&copy, KeyOrder::Sorted);
+            let db = Database::open(&store).unwrap();
+            let whole = cut == bytes.len();
+            assert_eq!(
+                db.table("t")
+                    .is_ok(),
+                whole,
+                "cut at {cut}"
+            );
+            let Outcome::Created(next) = run(&db, "CREATE TABLE u (a TEXT)").unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(next.id, 1 + i64::from(whole));
+        }
+    }
+}

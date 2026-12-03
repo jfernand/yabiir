@@ -258,6 +258,9 @@ pub enum Error {
     /// `INSERT … SELECT` whose query doesn't give the table's attributes.
     /// An unqualified name that more than one table of a product has.
     AmbiguousAttribute(String),
+    /// A lookup join was asked for, and neither attribute of the equality
+    /// is its table's key.
+    NoLookup,
     /// The same table twice in a `FROM` list, under the same name.
     RepeatedSource(String),
     /// A comparison of two attributes in different domains.
@@ -306,6 +309,10 @@ impl fmt::Display for Error {
             Error::AmbiguousAttribute(name) => write!(
                 f,
                 "more than one table has an attribute {name}: name it as table.{name}"
+            ),
+            Error::NoLookup => write!(
+                f,
+                "a lookup join needs the key of one table: neither attribute is a key"
             ),
             Error::RepeatedSource(name) => write!(
                 f,

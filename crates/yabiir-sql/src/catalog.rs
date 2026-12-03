@@ -335,6 +335,21 @@ pub struct Table {
 /// A store that holds tables.
 pub struct Database<'a> {
     store: &'a Engine,
+    /// A join method every join must use, instead of the planner's choice.
+    join: Option<JoinMethod>,
+}
+
+/// How a product with an equality between its two tables is computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinMethod {
+    /// Every pair, then the test: nested folds.
+    Product,
+    /// For each row of one table, a `get` on the other, whose key the
+    /// equality names.
+    Lookup,
+    /// Both tables in the order of the attributes the equality names,
+    /// walked together. A side not already in that order is sorted.
+    Merge,
 }
 
 /// What a statement did.
@@ -394,7 +409,7 @@ impl<'a> Database<'a> {
     /// The tables in `store`. An empty store gets a catalog with one row,
     /// its own.
     pub fn open(store: &'a Engine) -> Result<Self, Error> {
-        let db = Database { store };
+        let db = Database { store, join: None };
         let tables = catalog_table();
         let counter = db.counter_key();
         if store
@@ -569,6 +584,60 @@ impl<'a> Database<'a> {
         Extent::table(self.store, table.id)
     }
 
+    /// The same tables, with every join computed by `method`.
+    pub fn with_join(self, method: JoinMethod) -> Self {
+        Database {
+            join: Some(method),
+            ..self
+        }
+    }
+
+    /// Pick how to compute a product of two tables whose test is `a = b`,
+    /// with `a` in the first table and `b` in the second.
+    fn choose_join(&self, leaves: &[Leaf], filter: &Option<(usize, Check)>) -> Result<Join, Error> {
+        let Some((i, Check::Attribute(j))) = filter else {
+            return Ok(Join::Nested);
+        };
+        let width = leaves[0]
+            .table
+            .schema
+            .columns
+            .len();
+        if leaves.len() != 2 || (*i < width) == (*j < width) {
+            return Ok(Join::Nested);
+        }
+        let (a, b) = (*i.min(j), *i.max(j));
+        let (a_is_key, b_is_key) = (a == 0, b == width);
+        let sorted = self
+            .store
+            .key_order()
+            == KeyOrder::Sorted;
+        let merge = Join::Merge {
+            attributes: [a, b],
+            sort: [!(sorted && a_is_key), !(sorted && b_is_key)],
+        };
+        let lookup = if b_is_key {
+            Some(Join::Lookup {
+                inner: 1,
+                outer_attribute: a,
+            })
+        } else if a_is_key {
+            Some(Join::Lookup {
+                inner: 0,
+                outer_attribute: b,
+            })
+        } else {
+            None
+        };
+        match self.join {
+            Some(JoinMethod::Product) => Ok(Join::Nested),
+            Some(JoinMethod::Merge) => Ok(merge),
+            Some(JoinMethod::Lookup) => lookup.ok_or(Error::NoLookup),
+            None if sorted && a_is_key && b_is_key => Ok(merge),
+            None => Ok(lookup.unwrap_or(merge)),
+        }
+    }
+
     fn full_scan(&self) -> &'static str {
         match self
             .store
@@ -690,10 +759,12 @@ impl<'a> Database<'a> {
                     .collect::<Result<Vec<_>, _>>()?,
             ),
         };
+        let join = self.choose_join(&leaves, &filter)?;
         Ok(ProductPlan {
             leaves,
             columns,
-            filter,
+            filter: if join == Join::Nested { filter } else { None },
+            join,
             project,
             distinct: product.distinct,
         })
@@ -774,7 +845,7 @@ impl<'a> Database<'a> {
 
     /// The nested folds: the first table once, each next one once per row
     /// of the product so far.
-    fn run_product(&self, plan: &ProductPlan) -> Result<Rows, Error> {
+    fn run_nested(&self, plan: &ProductPlan) -> Result<(Vec<Vec<Datum>>, usize), Error> {
         let mut rows: Vec<Vec<Datum>> = vec![Vec::new()];
         let mut visited = 0;
         for leaf in &plan.leaves {
@@ -790,6 +861,105 @@ impl<'a> Database<'a> {
             }
             rows = next;
         }
+        Ok((rows, visited))
+    }
+
+    /// For each row of the outer table, a `get` of the key it names in the
+    /// inner one. Rows come out with the tables in `FROM` order.
+    fn run_lookup(
+        &self,
+        plan: &ProductPlan,
+        inner: usize,
+        outer_attribute: usize,
+    ) -> Result<(Vec<Vec<Datum>>, usize), Error> {
+        let outer = 1 - inner;
+        let offset = plan.offset(outer);
+        let found = self.run_leaf(&plan.leaves[outer])?;
+        let mut visited = found.visited;
+        let mut rows = Vec::new();
+        let leaf = &plan.leaves[inner];
+        for row in found.rows {
+            let Datum::Text(key) = &row[outer_attribute - offset] else {
+                unreachable!("a key is text");
+            };
+            let matched = table::execute_in(
+                &Plan::Get(key.clone()),
+                &leaf
+                    .table
+                    .schema,
+                self.extent(&leaf.table),
+            )?;
+            visited += matched.visited;
+            for m in matched.rows {
+                rows.push(if outer == 0 {
+                    [row.clone(), m].concat()
+                } else {
+                    [m, row.clone()].concat()
+                });
+            }
+        }
+        Ok((rows, visited))
+    }
+
+    /// Both tables in order of their attribute in the equality, walked
+    /// together: each group of equal values on one side meets the group of
+    /// the same value on the other.
+    fn run_merge(
+        &self,
+        plan: &ProductPlan,
+        attributes: [usize; 2],
+        sort: [bool; 2],
+    ) -> Result<(Vec<Vec<Datum>>, usize), Error> {
+        let mut sides = Vec::new();
+        let mut visited = 0;
+        for side in 0..2 {
+            let found = self.run_leaf(&plan.leaves[side])?;
+            visited += found.visited;
+            let at = attributes[side] - plan.offset(side);
+            let mut rows = found.rows;
+            if sort[side] {
+                rows.sort_by(|x, y| x[at].cmp(&y[at]));
+            }
+            sides.push((rows, at));
+        }
+        let ((left, a), (right, b)) = (&sides[0], &sides[1]);
+        let (mut i, mut j) = (0, 0);
+        let mut rows = Vec::new();
+        while i < left.len() && j < right.len() {
+            match left[i][*a].cmp(&right[j][*b]) {
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
+                Ordering::Equal => {
+                    let value = &left[i][*a];
+                    let i_end = i + left[i..]
+                        .iter()
+                        .take_while(|r| r[*a] == *value)
+                        .count();
+                    let j_end = j + right[j..]
+                        .iter()
+                        .take_while(|r| r[*b] == *value)
+                        .count();
+                    for l in &left[i..i_end] {
+                        for r in &right[j..j_end] {
+                            rows.push([l.clone(), r.clone()].concat());
+                        }
+                    }
+                    (i, j) = (i_end, j_end);
+                }
+            }
+        }
+        Ok((rows, visited))
+    }
+
+    fn run_product(&self, plan: &ProductPlan) -> Result<Rows, Error> {
+        let (mut rows, visited) = match plan.join {
+            Join::Nested => self.run_nested(plan)?,
+            Join::Lookup {
+                inner,
+                outer_attribute,
+            } => self.run_lookup(plan, inner, outer_attribute)?,
+            Join::Merge { attributes, sort } => self.run_merge(plan, attributes, sort)?,
+        };
         if let Some((index, check)) = &plan.filter {
             rows.retain(|row| match check {
                 Check::Literal(test) => test.holds_for(&row[*index]),
@@ -1038,11 +1208,44 @@ pub struct ProductPlan {
     /// Every attribute of the product, as `table.attribute`.
     columns: Vec<(String, Domain)>,
     filter: Option<(usize, Check)>,
+    join: Join,
     project: Option<Vec<usize>>,
     distinct: bool,
 }
 
+/// How a product computes its rows. `Lookup` and `Merge` compute only the
+/// rows that pass the equality, so they take the place of its filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Join {
+    Nested,
+    /// `inner` is the table looked up, 0 or 1; `outer_attribute` is the
+    /// attribute of the other table that names its key.
+    Lookup {
+        inner: usize,
+        outer_attribute: usize,
+    },
+    /// The two attributes of the equality, and whether each side has to be
+    /// sorted by its attribute.
+    Merge {
+        attributes: [usize; 2],
+        sort: [bool; 2],
+    },
+}
+
 impl ProductPlan {
+    /// The position of table `leaf`'s first attribute in the product.
+    fn offset(&self, leaf: usize) -> usize {
+        self.leaves[..leaf]
+            .iter()
+            .map(|l| {
+                l.table
+                    .schema
+                    .columns
+                    .len()
+            })
+            .sum()
+    }
+
     fn attributes(&self) -> Vec<(String, Domain)> {
         match &self.project {
             None => self
@@ -1228,13 +1431,80 @@ impl ProductPlan {
             line(f, depth, format!("Filter {name} {test}"))?;
             depth += 1;
         }
-        line(
-            f,
-            depth,
-            "Product (nested folds: each table once per row before it)".into(),
-        )?;
-        for leaf in &self.leaves {
-            leaf.explain(f, depth + 1)?;
+        let name = |i: usize| {
+            self.columns[i]
+                .0
+                .as_str()
+        };
+        match self.join {
+            Join::Nested => {
+                line(
+                    f,
+                    depth,
+                    "Product (nested folds: each table once per row before it)".into(),
+                )?;
+                for leaf in &self.leaves {
+                    leaf.explain(f, depth + 1)?;
+                }
+            }
+            Join::Lookup {
+                inner,
+                outer_attribute,
+            } => {
+                let key = self.offset(inner);
+                line(
+                    f,
+                    depth,
+                    format!("Join {} = {} (lookup)", name(outer_attribute), name(key)),
+                )?;
+                for (i, leaf) in self
+                    .leaves
+                    .iter()
+                    .enumerate()
+                {
+                    if i == inner {
+                        let Table {
+                            name: table, id, ..
+                        } = &leaf.table;
+                        let alias = leaf
+                            .alias
+                            .as_ref()
+                            .map(|a| format!(" AS {a}"))
+                            .unwrap_or_default();
+                        line(f, depth + 1, format!("From {table}{alias} (table {id})"))?;
+                        line(
+                            f,
+                            depth + 2,
+                            format!("Get {} (get: one lookup per row)", name(outer_attribute)),
+                        )?;
+                    } else {
+                        leaf.explain(f, depth + 1)?;
+                    }
+                }
+            }
+            Join::Merge { attributes, sort } => {
+                line(
+                    f,
+                    depth,
+                    format!(
+                        "Join {} = {} (merge)",
+                        name(attributes[0]),
+                        name(attributes[1])
+                    ),
+                )?;
+                for (i, leaf) in self
+                    .leaves
+                    .iter()
+                    .enumerate()
+                {
+                    if sort[i] {
+                        line(f, depth + 1, format!("Sort by {}", name(attributes[i])))?;
+                        leaf.explain(f, depth + 2)?;
+                    } else {
+                        leaf.explain(f, depth + 1)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1819,6 +2089,161 @@ mod tests {
             )
             .unwrap(),
             Outcome::Inserted(2)
+        );
+    }
+
+    fn plan_of(db: &Database, text: &str) -> String {
+        let Statement::Query(q) = parse(text).unwrap() else {
+            panic!("{text} isn't a query");
+        };
+        db.plan(&q)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn every_join_method_gives_the_products_answer() {
+        let queries = [
+            (
+                "SELECT computers.key, makers.since FROM computers, makers \
+                 WHERE computers.maker = makers.key",
+                vec!["c64|1954", "msx|1977"],
+            ),
+            (
+                "SELECT makers.key, computers.key FROM makers, computers \
+                 WHERE makers.key = computers.maker",
+                vec!["ascii|msx", "commodore|c64"],
+            ),
+            (
+                "SELECT computers.key, consoles.year FROM computers, consoles \
+                 WHERE computers.key = consoles.key",
+                vec!["c64|1990"],
+            ),
+            (
+                "SELECT computers.key, consoles.key FROM computers, consoles \
+                 WHERE computers.year = consoles.year",
+                vec!["msx|nes"],
+            ),
+            (
+                "SELECT a.key, b.key FROM computers a, consoles b WHERE a.maker = b.maker",
+                vec!["c64|c64"],
+            ),
+        ];
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            fill(&Database::open(&store).unwrap());
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+            for (maker, since) in [("commodore", 1954), ("nintendo", 1889), ("ascii", 1977)] {
+                run(
+                    &db,
+                    &format!("INSERT INTO makers VALUES ('{maker}', {since})"),
+                )
+                .unwrap();
+            }
+            for method in [
+                None,
+                Some(JoinMethod::Product),
+                Some(JoinMethod::Lookup),
+                Some(JoinMethod::Merge),
+            ] {
+                let db = match method {
+                    None => Database::open(&store).unwrap(),
+                    Some(m) => Database::open(&store)
+                        .unwrap()
+                        .with_join(m),
+                };
+                for (text, expected) in &queries {
+                    let found = run(&db, text);
+                    let no_key = text.contains("year = consoles.year") || text.contains("a.maker");
+                    if method == Some(JoinMethod::Lookup) && no_key {
+                        assert!(matches!(found, Err(Error::NoLookup)), "{text}");
+                    } else {
+                        assert_eq!(&rows(&db, text), expected, "{order:?} {method:?} {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_planner_picks_a_join_by_keys_and_order() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            fill(&db);
+            let key_to_key = plan_of(
+                &db,
+                "SELECT * FROM computers, consoles WHERE computers.key = consoles.key",
+            );
+            let to_key = plan_of(
+                &db,
+                "SELECT * FROM computers, consoles WHERE computers.maker = consoles.key",
+            );
+            let no_key = plan_of(
+                &db,
+                "SELECT * FROM computers, consoles WHERE computers.maker = consoles.maker",
+            );
+            let literal = plan_of(
+                &db,
+                "SELECT * FROM computers, consoles WHERE computers.maker = 'ascii'",
+            );
+            match order {
+                KeyOrder::Sorted => {
+                    assert!(
+                        key_to_key.starts_with("Join computers.key = consoles.key (merge)\n  From"),
+                        "{key_to_key}"
+                    );
+                }
+                KeyOrder::Hashed => {
+                    assert!(
+                        key_to_key.starts_with("Join computers.key = consoles.key (lookup)"),
+                        "{key_to_key}"
+                    );
+                }
+            }
+            assert!(
+                to_key.starts_with("Join computers.maker = consoles.key (lookup)"),
+                "{to_key}"
+            );
+            assert!(
+                to_key.contains("Get computers.maker (get: one lookup per row)"),
+                "{to_key}"
+            );
+            assert!(
+                no_key.contains("(merge)\n  Sort by computers.maker"),
+                "{no_key}"
+            );
+            assert!(
+                literal.starts_with("Filter computers.maker = 'ascii'\n  Product"),
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lookup_reads_one_table_and_the_matches() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Sorted);
+        let db = Database::open(&store).unwrap();
+        fill(&db);
+        let Outcome::Rows(found) = run(
+            &db,
+            "SELECT * FROM computers, consoles WHERE computers.maker = consoles.key",
+        )
+        .unwrap() else {
+            panic!("not a query");
+        };
+        assert!(
+            found
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            found.visited, 2,
+            "two computers, and two gets that find nothing"
         );
     }
 }

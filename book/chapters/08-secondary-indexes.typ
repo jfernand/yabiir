@@ -15,8 +15,8 @@ date replaces that scan with a range scan.
 A _secondary index_ maps the value of a field to the primary keys of the records that have it. A
 lookup through it takes two steps: a scan of the index for primary keys, then a `get` of each record.
 
-In a sorted store, a secondary index is one more table. Its key is the field's value followed by the
-record's primary key, and its value is empty:
+In a sorted store, a secondary index is one more table, of the kind @ch-tables put several of in one
+store. Its key is the field's value followed by the record's primary key, and its value is empty:
 
 ```text
 by_date:    (acct, mbox, date, uid)          → ()
@@ -110,12 +110,15 @@ so the versions of the deleted keys it drops are still accounted for.]
 yabiir-sql's index layer stores a table and its indices in one sorted store, using the composite keys
 of @ch-sorted. The first part of each key says which range it belongs to:#footnote[The code is
 #repo("crates/yabiir-sql/src/index.rs"), and every run in this chapter is from
-#repo("book/code/ch07/run.sh"), with its output in #repo("book/code/ch07/indexes.txt").]
+#repo("book/code/ch08/run.sh"), with its output in #repo("book/code/ch08/indexes.txt").]
 
 ```text
 (1, key)                → the row's attributes
 (2 + i, value, key)     → nothing: index i says this row has this value
 ```
+
+These are table ids, as in @ch-tables: the rows are table 1 and index `i` is table `2 + i`. The
+catalog doesn't record the indices yet, so the program that opens the store has to know them.
 
 Maintenance lives in this layer, so a program can't write a row and forget its index. An insert is
 one batch: a check that the key is absent, the row, and one entry per index. A change reads the row
@@ -146,7 +149,7 @@ the row can change between the two steps.
 === What it costs and what it buys
 
 We load 200,000 rows with zero to three indices, then ask for one year with and without
-one:#footnote[The program is #repo("book/code/ch07/src/bin/index-times.rs"). Each time is the median
+one:#footnote[The program is #repo("book/code/ch08/src/bin/index-times.rs"). Each time is the median
 of five runs, on a machine that was doing other work too, so only the rough ratios mean anything.]
 
 #output(title: "$ index-times DIR")[```
@@ -170,8 +173,8 @@ The gap grows with the table, since the scan reads every row and the index reads
 
 Written as one `put` per key, a crash can leave a row without its entries. We insert one row with two
 indices, cut the log at every byte of the insert, reopen, and compare every row with every
-entry:#footnote[The programs are #repo("book/code/ch07/src/bin/index-crash.rs") and
-#repo("book/code/ch07/src/bin/index-race.rs").]
+entry:#footnote[The programs are #repo("book/code/ch08/src/bin/index-crash.rs") and
+#repo("book/code/ch08/src/bin/index-race.rs").]
 
 #output(title: "$ index-crash DIR")[```
                   cuts disagreements
@@ -206,7 +209,7 @@ Its operations work on postings rather than single keys. `rust AND bitcask` _int
 postings — documents 12 and 40 — `OR` merges them, and a ranking orders the result. Each word's
 postings are one prefix of the index, in document order, so the intersection is an ordered walk over
 two prefixes at once. Here's one built over the 47 source files of yabiir 0.9.1, with one key per word
-and file:#footnote[The program is #repo("book/code/ch07/src/bin/inverted.rs"). A word is a run of
+and file:#footnote[The program is #repo("book/code/ch08/src/bin/inverted.rs"). A word is a run of
 at least three ASCII letters or digits, lower-cased.]
 
 #output(title: "$ inverted DIR crates/yabiir/src tombstone version")[```
@@ -243,12 +246,13 @@ That's a secondary index: one more table, paid for on every write.
 )
 
 #todo(
-  [The planner choosing an index by itself, instead of a program calling it.],
+  [The catalog recording each table's indices, and the planner choosing one by itself, instead of a
+   program calling it.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 6
-// body: e2eebc4841ce
+// revision: 7
+// body: d89bb9329dd0
 // activity: 2026-11-22 | r5 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r5 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r5 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

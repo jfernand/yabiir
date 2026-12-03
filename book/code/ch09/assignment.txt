@@ -1,0 +1,136 @@
+$ sql DIR "CREATE TABLE computers (maker TEXT, year INTEGER)"
+created table computers (id 1)
+
+$ sql DIR "CREATE TABLE consoles (maker TEXT, year INTEGER)"
+created table consoles (id 2)
+
+$ sql DIR "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('atari-800', 'atari', 1979)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('c64', 'commodore', 1982)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('atari-2600', 'atari', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('nes', 'nintendo', 1983)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('c64', 'commodore', 1990)"
+inserted 1 row
+
+$ sql DIR "CREATE TABLE classics (maker TEXT, year INTEGER)"
+created table classics (id 3)
+
+$ sql DIR "INSERT INTO classics SELECT * FROM computers WHERE year = 1982"
+plan:
+  From computers (table 1)
+    Filter year = 1982
+      FullScan (fold: every row of every table)
+inserted 2 rows
+
+$ sql DIR "SELECT * FROM classics"
+plan:
+  From classics (table 3)
+    FullScan (fold: every row of every table)
+ key         | maker     | year
+-------------+-----------+------
+ c64         | commodore | 1982
+ zx-spectrum | sinclair  | 1982
+(2 rows)
+rows visited: 14
+
+$ sql DIR "INSERT INTO classics SELECT * FROM consoles"
+plan:
+  From consoles (table 2)
+    FullScan (fold: every row of every table)
+error: key 'c64' already exists
+
+$ sql DIR "SELECT * FROM classics"
+plan:
+  From classics (table 3)
+    FullScan (fold: every row of every table)
+ key         | maker     | year
+-------------+-----------+------
+ zx-spectrum | sinclair  | 1982
+ c64         | commodore | 1982
+(2 rows)
+rows visited: 14
+
+$ sql DIR "INSERT INTO classics SELECT * FROM consoles EXCEPT SELECT * FROM classics"
+plan:
+  Except (merge)
+    Sort
+      From consoles (table 2)
+        FullScan (fold: every row of every table)
+    Sort
+      From classics (table 3)
+        FullScan (fold: every row of every table)
+error: key 'c64' already exists
+
+$ sql DIR "INSERT INTO classics SELECT * FROM consoles WHERE key = 'nes' UNION SELECT * FROM computers WHERE key = 'apple-ii'"
+plan:
+  Union (merge)
+    Sort
+      From consoles (table 2)
+        Get 'nes' (get: one lookup)
+    Sort
+      From computers (table 1)
+        Get 'apple-ii' (get: one lookup)
+inserted 2 rows
+
+$ sql DIR "SELECT * FROM classics"
+plan:
+  From classics (table 3)
+    FullScan (fold: every row of every table)
+ key         | maker     | year
+-------------+-----------+------
+ c64         | commodore | 1982
+ nes         | nintendo  | 1983
+ zx-spectrum | sinclair  | 1982
+ apple-ii    | apple     | 1977
+(4 rows)
+rows visited: 16
+
+$ sql DIR "INSERT INTO classics SELECT * FROM classics"
+plan:
+  From classics (table 3)
+    FullScan (fold: every row of every table)
+error: key 'c64' already exists
+
+$ sql DIR "CREATE TABLE makers (since INTEGER)"
+created table makers (id 4)
+
+$ sql DIR "INSERT INTO makers SELECT maker, year FROM consoles"
+plan:
+  From consoles (table 2)
+    Project maker, year
+      FullScan (fold: every row of every table)
+inserted 3 rows
+
+$ sql DIR "SELECT * FROM makers"
+plan:
+  From makers (table 4)
+    FullScan (fold: every row of every table)
+ key       | since
+-----------+-------
+ nintendo  | 1983
+ commodore | 1990
+ atari     | 1977
+(3 rows)
+rows visited: 20
+
+$ sql DIR "INSERT INTO makers SELECT year, maker FROM computers"
+error: makers has the attributes (key text, since integer), and the query gives (year integer, maker text)
+
+$ insert-crash DIR
+20 rows copied
+                  bytes  cuts  none  some   all
+row at a time      1300  1301    65  1235     1
+INSERT … SELECT     844   845   844     0     1

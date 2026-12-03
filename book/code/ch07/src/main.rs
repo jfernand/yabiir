@@ -30,8 +30,13 @@ fn main() {
     let store = Engine::open(dir, Options { key_order, ..Options::default() })
         .expect("open the store");
     let db = Database::open(&store).expect("open the catalog");
-    if let Statement::Query(query) = &statement {
-        match db.plan(query) {
+    let plan = match &statement {
+        Statement::Query(query) => Some(db.plan(query)),
+        Statement::InsertSelect(insert) => Some(db.plan_insert(insert).map(|(_, plan)| plan)),
+        _ => None,
+    };
+    if let Some(plan) = plan {
+        match plan {
             Ok(plan) => {
                 println!("plan:");
                 for line in plan.to_string().lines() {
@@ -46,7 +51,7 @@ fn main() {
     }
     match db.run(&statement) {
         Ok(Outcome::Created(t)) => println!("created table {} (id {})", t.name, t.id),
-        Ok(Outcome::Inserted) => println!("inserted 1 row"),
+        Ok(Outcome::Inserted(n)) => println!("inserted {n} {}", rows_word(n)),
         Ok(Outcome::Deleted(d)) => println!("deleted {} {}", d.rows, rows_word(d.rows)),
         Ok(Outcome::Updated(u)) => println!("updated {} {}", u.rows, rows_word(u.rows)),
         Ok(Outcome::Rows(rows)) => print_rows(&rows),

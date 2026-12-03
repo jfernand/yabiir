@@ -19,7 +19,7 @@ operators.
 
 == Tables
 
-A table's rows go under the composite keys of @ch-secondary: the row with key `k` in table `t` is
+A table's rows go under the composite keys of @ch-sorted: the row with key `k` in table `t` is
 stored at `(t, k)`. The table id is an integer, encoded with its sign bit flipped and big-endian, so
 every key of a table starts with the same nine bytes, and in a sorted store a table is one range of
 keys. Two tables can hold the same key, because `(1, 'c64')` and `(2, 'c64')` are different keys:
@@ -48,8 +48,8 @@ plan:
 
 The second one is the Commodore 64 Games System, a C64 without a keyboard, sold in 1990. Every
 statement now names its table, and `SELECT` names it after `FROM`.#footnote[The program is
-#repo("book/code/ch08/src/main.rs"). Every run in this chapter is from #repo("book/code/ch08/run.sh"),
-and its output is in #repo("book/code/ch08/tables.txt"). The code is in
+#repo("book/code/ch07/src/main.rs"). Every run in this chapter is from #repo("book/code/ch07/run.sh"),
+and its output is in #repo("book/code/ch07/tables.txt"). The code is in
 #repo("crates/yabiir-sql/src/catalog.rs").] The plans are those of the earlier chapters, under a
 `From` that says which table they read.
 
@@ -120,7 +120,7 @@ checks before it appends, so the log only holds what was written.
 Ids come from a counter instead of from the catalog's rows, because of what happens when two
 `CREATE TABLE`s run at once. The obvious way takes one more than the largest id in the catalog, and
 writes the new row with a check that the name is free:#footnote[The full program is
-#repo("book/code/ch08/src/bin/create-race.rs").]
+#repo("book/code/ch07/src/bin/create-race.rs").]
 
 ```rust
 let found = table::execute_in(&plan, &catalog_schema(), tables)?;
@@ -391,12 +391,11 @@ others.
 #todo(
   [`UNION ALL`, and more than one set operator in a query, with SQL's precedence.],
   [`DROP TABLE` and `ALTER TABLE`.],
-  [The catalog recording each table's indices, so the planner can choose one.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 1
-// body: f53bc6382dd4
+// revision: 2
+// body: 36260e2ce9cb
 // activity: 2026-12-02 | r1 | stage | yabiir | note | tracking started at research-done
 // activity: 2026-12-02 | r1 | stage | yabiir | note | new chapter, not reviewed by the author
 // chapter-status:end

@@ -1,12 +1,12 @@
 #!/bin/sh
 # Creates two tables through `sql`, fills them, and runs this chapter's statements: the catalog,
 # the bytes of a CREATE TABLE, the set operators, and threads creating tables at once.
-# Usage (from the repository root): book/code/ch08/run.sh <empty-scratch-dir>
+# Usage (from the repository root): book/code/ch07/run.sh <empty-scratch-dir>
 set -e
 D="$1/store"
 mkdir -p "$D"
-cargo build -q --release --manifest-path book/code/ch08/Cargo.toml
-B=book/code/ch08/target/release
+cargo build -q --release --manifest-path book/code/ch07/Cargo.toml
+B=book/code/ch07/target/release
 q() { echo "\$ sql DIR \"$1\"${2:+ $2}"; $B/sql "$D" "$1" $2; echo; }
 q "SELECT * FROM tables"
 q "CREATE TABLE computers (maker TEXT, year INTEGER)"

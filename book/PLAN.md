@@ -136,16 +136,20 @@ Not an operator, but π and σ need it to mean anything beyond one value.
 - **yabiir needs:** two ordered scans, merged in one pass: union, intersection and difference of two
   sorted key streams are three variations of the same merge loop.
 - **Note:** `UNION` is the set operator. `UNION ALL` is SQL's bag version, and out of scope.
-- **Status:** Chapter 8, *Tables and the Catalog*, drafted (2026-12-02). `yabiir-sql`'s `catalog`
+- **Status:** Chapter 7, *Tables and the Catalog*, drafted (2026-12-02). `yabiir-sql`'s `catalog`
   module stores rows at `(table id, key)`, keeps the catalog as table 0 (`tables`, attributes stored
   as text, as SQLite's `sqlite_schema` keeps `CREATE` text), and merges two sorted sides for the set
   operators, skipping the sort when a sorted store already gives key order. The race between
-  concurrent `CREATE TABLE`s is measured (`book/code/ch08/`). Chapter 7 still comes before it.
+  concurrent `CREATE TABLE`s is measured (`book/code/ch07/`).
 
 ### D4. Set-at-a-time `INSERT … SELECT`
 
 - `INSERT INTO classics SELECT … FROM computers WHERE year < 1983` — relational assignment: the
   result of a query, inserted as a relation. Closes the loop back to Part 1.
+- **Status:** Chapter 9, *INSERT … SELECT*, drafted (2026-12-03). `catalog::Database::insert_rows`
+  runs the query to the end, then writes its answer as one batch with an `Absent` check per key, so a
+  duplicate refuses every row and a crash leaves all or none (measured, `book/code/ch09/`). Conditions
+  are still equality only, so the chapter uses `year = 1982`, not `year < 1983`.
 
 ### 10. Secondary indices
 
@@ -153,11 +157,12 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
 
 - **yabiir needs:** an index table per indexed attribute, maintained on every write — in the same
   `write_batch` as the record (0.9), so a crash can't separate them.
-- **Status:** Chapter 7 drafted (2026-11-22). `yabiir-sql`'s `index` module keeps a table and its
+- **Status:** Chapter 8 drafted (2026-11-22), and moved after tables (2026-12-03). `yabiir-sql`'s `index` module keeps a table and its
   indices in one sorted store, on composite keys (`key` module), and the costs are measured. The
   planner doesn't choose an index yet.
 - **Placement:** after D2, D3 and tables: an index is one more table, and it has to be maintained on
-  insert, update and delete. Its draft is Chapter 7 for now, and moves after the set operators when tables exist.
+  insert, update and delete. It's Chapter 8, after tables and the set operators; the catalog doesn't
+  record indices yet.
 
 ### 6. × — Cartesian product, and ρ — rename
 

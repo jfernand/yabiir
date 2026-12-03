@@ -255,6 +255,12 @@ pub enum Error {
         left: String,
         right: String,
     },
+    /// `INSERT … SELECT` whose query doesn't give the table's attributes.
+    NotInsertCompatible {
+        table: String,
+        expected: String,
+        found: String,
+    },
     /// `INSERT` of a key the store already holds.
     DuplicateKey(String),
     /// A stored value that doesn't decode with this schema.
@@ -288,6 +294,14 @@ impl fmt::Display for Error {
                     "the sides have different attributes: ({left}) and ({right})"
                 )
             }
+            Error::NotInsertCompatible {
+                table,
+                expected,
+                found,
+            } => write!(
+                f,
+                "{table} has the attributes ({expected}), and the query gives ({found})"
+            ),
             Error::NoSuchField(name) => write!(f, "no field named {name}"),
             Error::WrongArity { expected, found } => write!(
                 f,

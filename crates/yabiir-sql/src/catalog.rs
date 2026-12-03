@@ -2,8 +2,9 @@
 //! table, `tables`, with id 0.
 //!
 //! ```text
-//! statement := create | query | insert | delete | update
+//! statement := create | query | insert | insert-select | delete | update
 //! create    := CREATE TABLE name '(' attribute { ',' attribute } ')'
+//! insert-select := INSERT INTO name query
 //! attribute := name TEXT | name INTEGER
 //! query     := select [ (UNION | INTERSECT | EXCEPT) select ]
 //! select    := SELECT [DISTINCT] fields FROM name [WHERE condition]
@@ -37,6 +38,7 @@ pub enum Statement {
     Create(Create),
     Query(Query),
     Insert(Insert),
+    InsertSelect(InsertSelect),
     Delete(Delete),
     Update(Update),
 }
@@ -46,6 +48,14 @@ pub enum Statement {
 pub struct Create {
     pub table: String,
     pub attributes: Vec<(String, Domain)>,
+}
+
+/// `INSERT INTO table query`: relational assignment, all of the query's
+/// answer inserted at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertSelect {
+    pub table: String,
+    pub query: Query,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +88,7 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
     } else if p.is_word("SELECT") {
         Statement::Query(query(&mut p)?)
     } else if p.is_word("INSERT") {
-        Statement::Insert(table::insert(&mut p)?)
+        insert(&mut p)?
     } else if p.is_word("DELETE") {
         Statement::Delete(table::delete(&mut p)?)
     } else if p.is_word("UPDATE") {
@@ -88,6 +98,22 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
     };
     end(&p)?;
     Ok(statement)
+}
+
+/// `INSERT INTO name VALUES (…)`, or `INSERT INTO name query`.
+fn insert(p: &mut Parser) -> Result<Statement, ParseError> {
+    let start = p.next;
+    p.expect_word("INSERT")?;
+    p.expect_word("INTO")?;
+    let table = table::name(p, "a table")?;
+    if p.is_word("SELECT") {
+        return Ok(Statement::InsertSelect(InsertSelect {
+            table,
+            query: query(p)?,
+        }));
+    }
+    p.next = start;
+    Ok(Statement::Insert(table::insert(p)?))
 }
 
 fn end(p: &Parser) -> Result<(), ParseError> {
@@ -183,7 +209,8 @@ pub struct Database<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Created(Table),
-    Inserted,
+    /// How many rows went in.
+    Inserted(usize),
     Deleted(Deleted),
     Updated(Updated),
     Rows(Rows),
@@ -541,6 +568,86 @@ impl<'a> Database<'a> {
         Ok((table, plan))
     }
 
+    /// Plan an `INSERT … SELECT`: the query's answer has to have the
+    /// table's domains, in the table's order. Names don't matter, as for
+    /// the set operators.
+    pub fn plan_insert(&self, insert: &InsertSelect) -> Result<(Table, QueryPlan), Error> {
+        let table = self.writable(&insert.table)?;
+        let plan = self.plan(&insert.query)?;
+        let leaf = match &plan {
+            QueryPlan::One(leaf) => leaf,
+            QueryPlan::Set { left, .. } => &left.leaf,
+        };
+        let found = leaf.attributes(
+            &insert
+                .query
+                .left
+                .select,
+        )?;
+        let expected = &table
+            .schema
+            .columns;
+        if !expected
+            .iter()
+            .map(|(_, d)| d)
+            .eq(found
+                .iter()
+                .map(|(_, d)| d))
+        {
+            return Err(Error::NotInsertCompatible {
+                table: table.name,
+                expected: describe(expected),
+                found: describe(&found),
+            });
+        }
+        Ok((table, plan))
+    }
+
+    /// Run the query, then write its whole answer as one batch: a check that
+    /// each key is absent, and its row. Either every row goes in or none
+    /// does. The answer is complete before the first write, so a query that
+    /// reads the table it inserts into sees none of its own rows.
+    pub fn insert_rows(&self, table: &Table, plan: &QueryPlan) -> Result<usize, Error> {
+        let found = self.execute(plan)?;
+        let extent = self.extent(table);
+        let mut keys: Vec<String> = Vec::new();
+        let mut batch = Vec::new();
+        for row in &found.rows {
+            let (key, value) = table::encode_values(row, &table.schema)?;
+            let stored = extent.key(&key);
+            batch.push(Op::Check {
+                key: stored.clone(),
+                cond: Cond::Absent,
+            });
+            batch.push(Op::Put { key: stored, value });
+            keys.push(key);
+        }
+        let mut sorted: Vec<&String> = keys
+            .iter()
+            .collect();
+        sorted.sort();
+        if let Some(pair) = sorted
+            .windows(2)
+            .find(|w| w[0] == w[1])
+        {
+            return Err(Error::DuplicateKey(pair[0].clone()));
+        }
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        match self
+            .store
+            .write_batch(batch)
+            .wait()
+        {
+            Ok(_) => Ok(keys.len()),
+            Err(yabiir::Error::ConditionFailed { index }) => {
+                Err(Error::DuplicateKey(keys[index / 2].clone()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Run one statement.
     pub fn run(&self, statement: &Statement) -> Result<Outcome, Error> {
         Ok(match statement {
@@ -549,7 +656,11 @@ impl<'a> Database<'a> {
             Statement::Insert(i) => {
                 let table = self.writable(&i.table)?;
                 table::insert_in(&i.values, &table.schema, self.extent(&table))?;
-                Outcome::Inserted
+                Outcome::Inserted(1)
+            }
+            Statement::InsertSelect(i) => {
+                let (table, plan) = self.plan_insert(i)?;
+                Outcome::Inserted(self.insert_rows(&table, &plan)?)
             }
             Statement::Delete(d) => {
                 let (table, plan) = self.plan_delete(d)?;
@@ -1048,5 +1159,59 @@ mod tests {
             };
             assert_eq!(next.id, 1 + i64::from(whole));
         }
+    }
+
+    #[test]
+    fn insert_select_writes_the_whole_answer_or_nothing() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            fill(&db);
+            run(&db, "CREATE TABLE classics (maker TEXT, year INTEGER)").unwrap();
+            let into = "INSERT INTO classics SELECT * FROM computers WHERE year = 1982 \
+                        UNION SELECT * FROM consoles WHERE year = 1983";
+            assert_eq!(run(&db, into).unwrap(), Outcome::Inserted(2));
+            assert_eq!(
+                rows(&db, "SELECT * FROM classics"),
+                ["c64|commodore|1982", "nes|nintendo|1983"]
+            );
+            // msx is new, c64 is already there: neither goes in.
+            assert!(matches!(run(&db, "INSERT INTO classics SELECT * FROM computers").unwrap_err(), Error::DuplicateKey(k) if k == "c64"));
+            assert_eq!(rows(&db, "SELECT * FROM classics").len(), 2);
+            // The answer itself repeats c64, with two years.
+            run(&db, "CREATE TABLE both_c64 (maker TEXT, year INTEGER)").unwrap();
+            assert!(matches!(run(
+                    &db,
+                    "INSERT INTO both_c64 SELECT * FROM computers WHERE key = 'c64' \
+                     UNION SELECT * FROM consoles WHERE key = 'c64'"
+                )
+                .unwrap_err(), Error::DuplicateKey(k) if k == "c64"));
+            assert!(rows(&db, "SELECT * FROM both_c64").is_empty());
+            // An empty answer inserts nothing, and a table can read itself.
+            assert_eq!(
+                run(&db, "INSERT INTO classics SELECT * FROM computers WHERE year = 2000").unwrap(),
+                Outcome::Inserted(0)
+            );
+            assert!(matches!(run(&db, "INSERT INTO classics SELECT * FROM classics").unwrap_err(), Error::DuplicateKey(k) if k == "c64"));
+        }
+    }
+
+    #[test]
+    fn insert_select_checks_domains_not_names() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Sorted);
+        let db = Database::open(&store).unwrap();
+        fill(&db);
+        run(&db, "CREATE TABLE makers (founded INTEGER)").unwrap();
+        assert_eq!(
+            run(&db, "INSERT INTO makers SELECT maker, year FROM computers").unwrap(),
+            Outcome::Inserted(2)
+        );
+        assert_eq!(rows(&db, "SELECT * FROM makers"), ["ascii|1983", "commodore|1982"]);
+        let err = run(&db, "INSERT INTO makers SELECT year, maker FROM consoles").unwrap_err();
+        assert!(matches!(err, Error::NotInsertCompatible { .. }), "{err}");
+        assert!(matches!(run(&db, "INSERT INTO tables SELECT * FROM tables").unwrap_err(), Error::ReadOnlyTable(k) if k == "tables"));
+        assert!(matches!(run(&db, "INSERT INTO nowhere SELECT * FROM computers").unwrap_err(), Error::UnknownTable(k) if k == "nowhere"));
     }
 }

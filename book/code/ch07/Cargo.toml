@@ -1,11 +1,15 @@
 [package]
-name = "indexes"
+name = "tables"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 # Not a member of the yabiir workspace: book programs build on their own.
 [workspace]
+
+[[bin]]
+name = "sql"
+path = "src/main.rs"
 
 [dependencies]
 yabiir = { path = "../../../crates/yabiir" }

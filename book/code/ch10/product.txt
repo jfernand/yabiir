@@ -1,0 +1,119 @@
+$ sql DIR "CREATE TABLE computers (maker TEXT, year INTEGER)"
+created table computers (id 1)
+
+$ sql DIR "CREATE TABLE consoles (maker TEXT, year INTEGER)"
+created table consoles (id 2)
+
+$ sql DIR "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('atari-800', 'atari', 1979)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('c64', 'commodore', 1982)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('atari-2600', 'atari', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('nes', 'nintendo', 1983)"
+inserted 1 row
+
+$ sql DIR "SELECT * FROM computers, consoles" --sorted
+plan:
+  Product (nested folds: each table once per row before it)
+    From computers (table 1)
+      FullScan (scan: the table's keys)
+    From consoles (table 2)
+      FullScan (scan: the table's keys)
+ computers.key | computers.maker | computers.year | consoles.key | consoles.maker | consoles.year
+---------------+-----------------+----------------+--------------+----------------+---------------
+ apple-ii      | apple           | 1977           | atari-2600   | atari          | 1977
+ apple-ii      | apple           | 1977           | nes          | nintendo       | 1983
+ atari-800     | atari           | 1979           | atari-2600   | atari          | 1977
+ atari-800     | atari           | 1979           | nes          | nintendo       | 1983
+ c64           | commodore       | 1982           | atari-2600   | atari          | 1977
+ c64           | commodore       | 1982           | nes          | nintendo       | 1983
+(6 rows)
+rows visited: 9
+
+$ sql DIR "SELECT key FROM computers, consoles"
+error: more than one table has an attribute key: name it as table.key
+
+$ sql DIR "SELECT * FROM computers, computers"
+error: computers is named twice in FROM: give one of them another name
+
+$ sql DIR "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker"
+plan:
+  Project computers.key, consoles.key
+    Filter computers.maker = consoles.maker
+      Product (nested folds: each table once per row before it)
+        From computers (table 1)
+          FullScan (fold: every row of every table)
+        From consoles (table 2)
+          FullScan (fold: every row of every table)
+ computers.key | consoles.key
+---------------+--------------
+ atari-800     | atari-2600
+(1 row)
+rows visited: 36
+
+$ sql DIR "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted
+plan:
+  Project computers.key, consoles.key
+    Filter computers.maker = consoles.maker
+      Product (nested folds: each table once per row before it)
+        From computers (table 1)
+          FullScan (scan: the table's keys)
+        From consoles (table 2)
+          FullScan (scan: the table's keys)
+ computers.key | consoles.key
+---------------+--------------
+ atari-800     | atari-2600
+(1 row)
+rows visited: 9
+
+$ sql DIR "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.year"
+error: computers.maker and consoles.year are in different domains
+
+$ sql DIR "SELECT older.key, newer.key FROM computers older, consoles AS newer WHERE older.year = newer.year" --sorted
+plan:
+  Project older.key, newer.key
+    Filter older.year = newer.year
+      Product (nested folds: each table once per row before it)
+        From computers AS older (table 1)
+          FullScan (scan: the table's keys)
+        From consoles AS newer (table 2)
+          FullScan (scan: the table's keys)
+ older.key | newer.key
+-----------+------------
+ apple-ii  | atari-2600
+(1 row)
+rows visited: 9
+
+$ sql DIR "SELECT first.key, second.key FROM computers first, computers second WHERE first.maker = 'atari'" --sorted
+plan:
+  Project first.key, second.key
+    Filter first.maker = 'atari'
+      Product (nested folds: each table once per row before it)
+        From computers AS first (table 1)
+          FullScan (scan: the table's keys)
+        From computers AS second (table 1)
+          FullScan (scan: the table's keys)
+ first.key | second.key
+-----------+------------
+ atari-800 | apple-ii
+ atari-800 | atari-800
+ atari-800 | c64
+(3 rows)
+rows visited: 12
+
+$ product-cost DIR
+SELECT a.key, b.key FROM a, b WHERE a.v = b.v
+store       n   product   rows       read        ms
+hashed     10       100     10        264       0.4
+hashed    100     10000    100      20604      26.1
+hashed   1000   1000000   1000    2006004    2453.7
+sorted     10       100     10        110       0.3
+sorted    100     10000    100      10100      17.2
+sorted   1000   1000000   1000    1001000    1409.3

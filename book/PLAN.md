@@ -148,8 +148,8 @@ Not an operator, but π and σ need it to mean anything beyond one value.
   result of a query, inserted as a relation. Closes the loop back to Part 1.
 - **Status:** Chapter 9, *INSERT … SELECT*, drafted (2026-12-03). `catalog::Database::insert_rows`
   runs the query to the end, then writes its answer as one batch with an `Absent` check per key, so a
-  duplicate refuses every row and a crash leaves all or none (measured, `book/code/ch09/`). Conditions
-  are still equality only, so the chapter uses `year = 1982`, not `year < 1983`.
+  duplicate refuses every row and a crash leaves all or none (measured, `book/code/ch09/`). The chapter
+  uses `year = 1982`: there's no `<`, only `=` and `BETWEEN`.
 
 ### 10. Secondary indices
 
@@ -171,6 +171,9 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   algebra (he addressed attributes by position and domain); textbooks added ρ for exactly this. It
   appears here as a footnote-sized tool, not a section of its own.
 - **yabiir needs:** a fold nested inside a fold. Deliberately expensive, as the motivation for join.
+- **Status:** Chapter 10, *Cartesian Product*, drafted (2026-12-03). `FROM a, b [AS x]`, qualified
+  names, and `WHERE a.x = b.y` in `catalog`; the plan is nested folds, σ and π on top, with no push-down
+  yet. The cost (`n + n²` records sorted, about twice that hashed) is measured in `book/code/ch10/`.
 
 ### 7. ⋈ — Join
 

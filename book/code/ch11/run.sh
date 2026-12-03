@@ -1,0 +1,34 @@
+#!/bin/sh
+# Fills three tables through `sql` and runs this chapter's joins: a lookup by key, a merge of two
+# ordered scans, a sort-merge, the method forced by --join, a maker that isn't there, and the costs.
+# Usage (from the repository root): book/code/ch11/run.sh <empty-scratch-dir>
+set -e
+D="$1/store"
+mkdir -p "$D"
+cargo build -q --release --manifest-path book/code/ch11/Cargo.toml
+B=book/code/ch11/target/release
+q() { echo "\$ sql DIR \"$1\"${2:+ $2}${3:+ $3}"; $B/sql "$D" "$1" $2 $3; echo; }
+q "CREATE TABLE computers (maker TEXT, year INTEGER)"
+q "CREATE TABLE consoles (maker TEXT, year INTEGER)"
+q "CREATE TABLE makers (since INTEGER)"
+q "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)"
+q "INSERT INTO computers VALUES ('atari-800', 'atari', 1979)"
+q "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)"
+q "INSERT INTO computers VALUES ('c64', 'commodore', 1982)"
+q "INSERT INTO consoles VALUES ('atari-2600', 'atari', 1977)"
+q "INSERT INTO consoles VALUES ('nes', 'nintendo', 1983)"
+q "INSERT INTO consoles VALUES ('c64', 'commodore', 1990)"
+q "INSERT INTO makers VALUES ('apple', 1976)"
+q "INSERT INTO makers VALUES ('atari', 1972)"
+q "INSERT INTO makers VALUES ('commodore', 1954)"
+q "INSERT INTO makers VALUES ('nintendo', 1889)"
+J="SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key"
+q "$J"
+q "$J" --sorted
+q "$J" --join=merge
+q "$J" --sorted --join=merge
+q "$J" --sorted --join=product
+q "SELECT computers.key, consoles.year FROM computers, consoles WHERE computers.key = consoles.key" --sorted
+q "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted
+q "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted --join=lookup
+echo "\$ join-cost DIR"; $B/join-cost "$1/cost"

@@ -184,6 +184,10 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   but not enforced yet (step D5).
 - **yabiir needs:** nothing new: an index nested-loop join is a `fold` over one side and a `get` on the
   other; a merge join is two ordered scans. The book measures both against step 6's product.
+- **Status:** Chapter 11, *Joins*, drafted (2026-12-03). `catalog` plans an equality between two
+  tables as a lookup join (the other side's key), a merge join (no sort when both are keys in a
+  sorted store), or a sort-merge, by fixed rules; `Database::with_join` forces one. Measured against
+  the product in `book/code/ch11/` (a short run, not a campaign: n ≤ 10,000, product only at 1,000).
 
 ### D5. Integrity constraints — foreign keys
 

@@ -16,7 +16,8 @@ other, and it's the first operator whose answer has more attributes than any of 
 In SQL, the product is a `FROM` with more than one table:#footnote[The program is
 #repo("book/code/ch10/src/main.rs"), the `sql` of @ch-tables. Every run in this chapter is from
 #repo("book/code/ch10/run.sh"), and its output is in #repo("book/code/ch10/product.txt"). The code
-is in #repo("crates/yabiir-sql/src/catalog.rs").]
+is in #repo("crates/yabiir-sql/src/catalog.rs"). The programs of this chapter compute every product
+as nested folds, even where @ch-join's planner would choose a join.]
 
 #output(title: "$ sql DIR \"SELECT * FROM computers, consoles\" --sorted", size: 6.2pt)[```
 plan:

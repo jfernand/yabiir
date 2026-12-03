@@ -1,0 +1,173 @@
+$ sql DIR "CREATE TABLE computers (maker TEXT, year INTEGER)"
+created table computers (id 1)
+
+$ sql DIR "CREATE TABLE consoles (maker TEXT, year INTEGER)"
+created table consoles (id 2)
+
+$ sql DIR "CREATE TABLE makers (since INTEGER)"
+created table makers (id 3)
+
+$ sql DIR "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('atari-800', 'atari', 1979)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('c64', 'commodore', 1982)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('atari-2600', 'atari', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('nes', 'nintendo', 1983)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('c64', 'commodore', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO makers VALUES ('apple', 1976)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO makers VALUES ('atari', 1972)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO makers VALUES ('commodore', 1954)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO makers VALUES ('nintendo', 1889)"
+inserted 1 row
+
+$ sql DIR "SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key"
+plan:
+  Project computers.key, makers.since
+    Join computers.maker = makers.key (lookup)
+      From computers (table 1)
+        FullScan (fold: every row of every table)
+      From makers (table 3)
+        Get computers.maker (get: one lookup per row)
+ computers.key | makers.since
+---------------+--------------
+ c64           | 1954
+ atari-800     | 1972
+ apple-ii      | 1976
+(3 rows)
+rows visited: 19
+
+$ sql DIR "SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key" --sorted
+plan:
+  Project computers.key, makers.since
+    Join computers.maker = makers.key (lookup)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+      From makers (table 3)
+        Get computers.maker (get: one lookup per row)
+ computers.key | makers.since
+---------------+--------------
+ apple-ii      | 1976
+ atari-800     | 1972
+ c64           | 1954
+(3 rows)
+rows visited: 7
+
+$ sql DIR "SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key" --join=merge
+plan:
+  Project computers.key, makers.since
+    Join computers.maker = makers.key (merge)
+      Sort by computers.maker
+        From computers (table 1)
+          FullScan (fold: every row of every table)
+      Sort by makers.key
+        From makers (table 3)
+          FullScan (fold: every row of every table)
+ computers.key | makers.since
+---------------+--------------
+ apple-ii      | 1976
+ atari-800     | 1972
+ c64           | 1954
+(3 rows)
+rows visited: 32
+
+$ sql DIR "SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key" --sorted --join=merge
+plan:
+  Project computers.key, makers.since
+    Join computers.maker = makers.key (merge)
+      Sort by computers.maker
+        From computers (table 1)
+          FullScan (scan: the table's keys)
+      From makers (table 3)
+        FullScan (scan: the table's keys)
+ computers.key | makers.since
+---------------+--------------
+ apple-ii      | 1976
+ atari-800     | 1972
+ c64           | 1954
+(3 rows)
+rows visited: 8
+
+$ sql DIR "SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key" --sorted --join=product
+plan:
+  Project computers.key, makers.since
+    Filter computers.maker = makers.key
+      Product (nested folds: each table once per row before it)
+        From computers (table 1)
+          FullScan (scan: the table's keys)
+        From makers (table 3)
+          FullScan (scan: the table's keys)
+ computers.key | makers.since
+---------------+--------------
+ apple-ii      | 1976
+ atari-800     | 1972
+ c64           | 1954
+(3 rows)
+rows visited: 20
+
+$ sql DIR "SELECT computers.key, consoles.year FROM computers, consoles WHERE computers.key = consoles.key" --sorted
+plan:
+  Project computers.key, consoles.year
+    Join computers.key = consoles.key (merge)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+      From consoles (table 2)
+        FullScan (scan: the table's keys)
+ computers.key | consoles.year
+---------------+---------------
+ c64           | 1990
+(1 row)
+rows visited: 7
+
+$ sql DIR "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted
+plan:
+  Project computers.key, consoles.key
+    Join computers.maker = consoles.maker (merge)
+      Sort by computers.maker
+        From computers (table 1)
+          FullScan (scan: the table's keys)
+      Sort by consoles.maker
+        From consoles (table 2)
+          FullScan (scan: the table's keys)
+ computers.key | consoles.key
+---------------+--------------
+ atari-800     | atari-2600
+ c64           | c64
+(2 rows)
+rows visited: 7
+
+$ sql DIR "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted --join=lookup
+error: a lookup join needs the key of one table: neither attribute is a key
+
+$ join-cost DIR
+SELECT a.key, b.v FROM a, b WHERE a.ref = b.key
+store        n method         read        ms
+hashed    1000 lookup         3004       7.0
+hashed    1000 merge          4008       8.7
+hashed    1000 product     2006004    3451.8
+hashed   10000 lookup        30004      63.9
+hashed   10000 merge         40008      80.9
+sorted    1000 lookup         2000       4.7
+sorted    1000 merge          2000       4.6
+sorted    1000 product     1001000    1571.1
+sorted   10000 lookup        20000      27.6
+sorted   10000 merge         20000      22.2

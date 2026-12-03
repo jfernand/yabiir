@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use yabiir::{Bitcask, Engine, KeyOrder, Options};
-use yabiir_sql::catalog::{Database, Outcome, parse};
+use yabiir_sql::catalog::{Database, JoinMethod, Outcome, parse};
 
 fn run(db: &Database, text: &str) -> Outcome {
     db.run(&parse(text).unwrap()).unwrap()
@@ -17,7 +17,7 @@ fn run(db: &Database, text: &str) -> Outcome {
 
 fn measure(dir: &Path, key_order: KeyOrder, n: usize) {
     let store = Engine::open(dir, Options { key_order, ..Options::default() }).unwrap();
-    let db = Database::open(&store).unwrap();
+    let db = Database::open(&store).unwrap().with_join(JoinMethod::Product);
     run(&db, "CREATE TABLE a (v INTEGER)");
     run(&db, "CREATE TABLE b (v INTEGER)");
     for i in 0..n {

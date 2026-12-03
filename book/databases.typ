@@ -31,6 +31,7 @@
 #include "chapters/08-secondary-indexes.typ"
 #include "chapters/09-insert-select.typ"
 #include "chapters/10-product.typ"
+#include "chapters/11-join.typ"
 
 #appendices[
 #include "chapters/A-bags-and-nulls.typ"

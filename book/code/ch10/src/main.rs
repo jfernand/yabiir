@@ -3,7 +3,7 @@
 //! usage: sql <store-dir> <statement> [--sorted]
 
 use yabiir::{Bitcask, Engine, KeyOrder, Options};
-use yabiir_sql::catalog::{self, Database, Outcome, Statement};
+use yabiir_sql::catalog::{self, Database, JoinMethod, Outcome, Statement};
 use yabiir_sql::table::Rows;
 
 fn main() {
@@ -29,7 +29,8 @@ fn main() {
     };
     let store = Engine::open(dir, Options { key_order, ..Options::default() })
         .expect("open the store");
-    let db = Database::open(&store).expect("open the catalog");
+    // Every product as nested folds: joins are the next chapter.
+    let db = Database::open(&store).expect("open the catalog").with_join(JoinMethod::Product);
     let plan = match &statement {
         Statement::Query(query) => Some(db.plan(query)),
         Statement::InsertSelect(insert) => Some(db.plan_insert(insert).map(|(_, plan)| plan)),

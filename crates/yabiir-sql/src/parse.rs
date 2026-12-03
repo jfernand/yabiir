@@ -140,7 +140,15 @@ pub(crate) fn tokenize(text: &str) -> Result<Vec<(usize, Token)>, ParseError> {
                 tokens.push((start, Token::String(value)));
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                // A qualified name, `table.attribute`, is one word.
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_'
+                        || (bytes[i] == b'.'
+                            && bytes
+                                .get(i + 1)
+                                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')))
+                {
                     i += 1;
                 }
                 tokens.push((start, Token::Word(text[start..i].to_ascii_uppercase())));

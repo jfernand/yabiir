@@ -70,7 +70,7 @@ impl fmt::Display for Datum {
 }
 
 /// A datum as SQL.
-struct Sql<'a>(&'a Datum);
+pub(crate) struct Sql<'a>(pub(crate) &'a Datum);
 
 impl fmt::Display for Sql<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -256,6 +256,15 @@ pub enum Error {
         right: String,
     },
     /// `INSERT … SELECT` whose query doesn't give the table's attributes.
+    /// An unqualified name that more than one table of a product has.
+    AmbiguousAttribute(String),
+    /// The same table twice in a `FROM` list, under the same name.
+    RepeatedSource(String),
+    /// A comparison of two attributes in different domains.
+    DifferentDomains {
+        left: String,
+        right: String,
+    },
     NotInsertCompatible {
         table: String,
         expected: String,
@@ -293,6 +302,17 @@ impl fmt::Display for Error {
                     f,
                     "the sides have different attributes: ({left}) and ({right})"
                 )
+            }
+            Error::AmbiguousAttribute(name) => write!(
+                f,
+                "more than one table has an attribute {name}: name it as table.{name}"
+            ),
+            Error::RepeatedSource(name) => write!(
+                f,
+                "{name} is named twice in FROM: give one of them another name"
+            ),
+            Error::DifferentDomains { left, right } => {
+                write!(f, "{left} and {right} are in different domains")
             }
             Error::NotInsertCompatible {
                 table,
@@ -389,7 +409,7 @@ pub enum Test {
 }
 
 impl Test {
-    fn holds_for(&self, datum: &Datum) -> bool {
+    pub(crate) fn holds_for(&self, datum: &Datum) -> bool {
         match self {
             Test::Equals(v) => datum == v,
             Test::Between(low, high) => low <= datum && datum <= high,
@@ -528,7 +548,7 @@ fn condition(p: &mut Parser) -> Result<Condition, ParseError> {
     Ok(Condition { field, test })
 }
 
-fn literal(p: &mut Parser) -> Result<Datum, ParseError> {
+pub(crate) fn literal(p: &mut Parser) -> Result<Datum, ParseError> {
     let datum = match p.peek() {
         Token::Integer(n) => Datum::Integer(*n),
         // The tokenizer cuts strings at ASCII quotes, so they stay UTF-8.

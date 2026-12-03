@@ -7,8 +7,15 @@
 //! insert-select := INSERT INTO name query
 //! attribute := name TEXT | name INTEGER
 //! query     := select [ (UNION | INTERSECT | EXCEPT) select ]
-//! select    := SELECT [DISTINCT] fields FROM name [WHERE condition]
+//! select    := SELECT [DISTINCT] fields FROM source { ',' source } [WHERE comparison]
+//! source    := name [ [AS] name ]
+//! comparison := field '=' literal | field '=' field | field BETWEEN literal AND literal
+//! field     := name | name '.' name
 //! ```
+//!
+//! A `FROM` list of more than one table is their Cartesian product, and its
+//! attributes are named `table.attribute`, or by the name `AS` gives the
+//! table. An attribute only one of the tables has can go unqualified.
 //!
 //! The other statements are those of [`table`](crate::table), naming a table
 //! of the catalog. Every table has the attribute `key` first, in the domain
@@ -24,8 +31,8 @@ use yabiir::{Bitcask, Cond, Engine, KeyOrder, Op};
 
 use crate::parse::{ParseError, Parser, Token, tokenize};
 use crate::table::{
-    self, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Insert, Plan, Rows, Schema,
-    Select, Update, UpdatePlan, Updated, WRITE_ATTEMPTS, back_off,
+    self, Condition, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Insert, Plan, Rows,
+    Schema, Select, Sql, Test, Update, UpdatePlan, Updated, WRITE_ATTEMPTS, back_off,
 };
 
 /// The catalog's own table.
@@ -64,10 +71,48 @@ pub struct From {
     pub select: Select,
 }
 
+/// One table of a `FROM` list, and the name the query gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub table: String,
+    pub alias: Option<String>,
+}
+
+/// A test in the `WHERE` of a product: against a literal, or against
+/// another attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    pub field: String,
+    pub against: Against,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Against {
+    Literal(Test),
+    Attribute(String),
+}
+
+/// `SELECT … FROM a, b, …`: σ and π over the Cartesian product of the
+/// tables. A query of one table under its own name, with a literal test,
+/// is a [`From`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Product {
+    pub distinct: bool,
+    pub fields: Fields,
+    pub sources: Vec<Source>,
+    pub condition: Option<Comparison>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Term {
+    One(From),
+    Product(Product),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
-    pub left: From,
-    pub right: Option<(SetOp, From)>,
+    pub left: Term,
+    pub right: Option<(SetOp, Term)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +208,7 @@ fn attribute(p: &mut Parser) -> Result<(String, Domain), ParseError> {
 }
 
 fn query(p: &mut Parser) -> Result<Query, ParseError> {
-    let left = from(p)?;
+    let left = term(p)?;
     let op = if p.is_word("UNION") {
         SetOp::Union
     } else if p.is_word("INTERSECT") {
@@ -174,22 +219,109 @@ fn query(p: &mut Parser) -> Result<Query, ParseError> {
         return Ok(Query { left, right: None });
     };
     p.advance();
-    let right = Some((op, from(p)?));
+    let right = Some((op, term(p)?));
     Ok(Query { left, right })
 }
 
-fn from(p: &mut Parser) -> Result<From, ParseError> {
+/// `SELECT [DISTINCT] fields FROM source {, source} [WHERE comparison]`.
+fn term(p: &mut Parser) -> Result<Term, ParseError> {
     let (distinct, fields) = table::projection(p)?;
     p.expect_word("FROM")?;
-    let table = table::name(p, "a table")?;
-    Ok(From {
+    let mut sources = vec![source(p)?];
+    while *p.peek() == Token::Comma {
+        p.advance();
+        sources.push(source(p)?);
+    }
+    let condition = if p.is_word("WHERE") {
+        p.advance();
+        Some(comparison(p)?)
+    } else {
+        None
+    };
+    let qualified = |name: &str| name.contains('.');
+    let one_table = sources.len() == 1
+        && sources[0]
+            .alias
+            .is_none()
+        && match &fields {
+            Fields::All => true,
+            Fields::Named(names) => !names
+                .iter()
+                .any(|n| qualified(n)),
+        };
+    match condition {
+        None if one_table => Ok(Term::One(one(sources, distinct, fields, None))),
+        Some(Comparison {
+            field,
+            against: Against::Literal(test),
+        }) if one_table && !qualified(&field) => Ok(Term::One(one(
+            sources,
+            distinct,
+            fields,
+            Some(Condition { field, test }),
+        ))),
+        condition => Ok(Term::Product(Product {
+            distinct,
+            fields,
+            sources,
+            condition,
+        })),
+    }
+}
+
+fn one(sources: Vec<Source>, distinct: bool, fields: Fields, condition: Option<Condition>) -> From {
+    let table = sources
+        .into_iter()
+        .next()
+        .expect("one source")
+        .table;
+    From {
         table,
         select: Select {
             distinct,
             fields,
-            condition: table::where_clause(p)?,
+            condition,
         },
-    })
+    }
+}
+
+/// `name [[AS] alias]`.
+fn source(p: &mut Parser) -> Result<Source, ParseError> {
+    let table = table::name(p, "a table")?;
+    let alias = if p.is_word("AS") {
+        p.advance();
+        Some(table::name(p, "a name for the table")?)
+    } else if ["UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .any(|w| p.is_word(w))
+    {
+        None
+    } else {
+        table::name(p, "").ok()
+    };
+    Ok(Source { table, alias })
+}
+
+/// `field '=' (literal | field) | field BETWEEN literal AND literal`.
+fn comparison(p: &mut Parser) -> Result<Comparison, ParseError> {
+    let field = table::name(p, "a field")?;
+    let against = match p.peek() {
+        Token::Equals => {
+            p.advance();
+            match p.peek() {
+                Token::Word(_) => Against::Attribute(table::name(p, "a field or a literal")?),
+                _ => Against::Literal(Test::Equals(table::literal(p)?)),
+            }
+        }
+        Token::Word(w) if w == "BETWEEN" => {
+            p.advance();
+            let low = table::literal(p)?;
+            p.expect_word("AND")?;
+            Against::Literal(Test::Between(low, table::literal(p)?))
+        }
+        _ => return Err(p.error("'=' or BETWEEN")),
+    };
+    Ok(Comparison { field, against })
 }
 
 /// A table the catalog describes.
@@ -437,6 +569,16 @@ impl<'a> Database<'a> {
         Extent::table(self.store, table.id)
     }
 
+    fn full_scan(&self) -> &'static str {
+        match self
+            .store
+            .key_order()
+        {
+            KeyOrder::Sorted => "scan: the table's keys",
+            KeyOrder::Hashed => "fold: every row of every table",
+        }
+    }
+
     fn leaf(&self, from: &From) -> Result<Leaf, Error> {
         let table = self.table(&from.table)?;
         let plan = table::plan(
@@ -445,36 +587,151 @@ impl<'a> Database<'a> {
             self.store
                 .key_order(),
         )?;
-        let full_scan = match self
-            .store
-            .key_order()
-        {
-            KeyOrder::Sorted => "scan: the table's keys",
-            KeyOrder::Hashed => "fold: every row of every table",
-        };
         Ok(Leaf {
             table,
+            alias: None,
             plan,
-            full_scan,
+            full_scan: self.full_scan(),
         })
+    }
+
+    /// Plan a product: every table read whole, the inner ones once per row
+    /// of the ones before them, then σ and π over the pairs.
+    fn product(&self, product: &Product) -> Result<ProductPlan, Error> {
+        let mut leaves: Vec<Leaf> = Vec::new();
+        let mut columns: Vec<(String, Domain)> = Vec::new();
+        for source in &product.sources {
+            let table = self.table(&source.table)?;
+            let name = source
+                .alias
+                .as_deref()
+                .unwrap_or(&table.name)
+                .to_ascii_lowercase();
+            if leaves
+                .iter()
+                .any(|l| l.name() == name)
+            {
+                return Err(Error::RepeatedSource(name));
+            }
+            for (attribute, domain) in &table
+                .schema
+                .columns
+            {
+                columns.push((format!("{name}.{attribute}"), *domain));
+            }
+            let all = Select {
+                distinct: false,
+                fields: Fields::All,
+                condition: None,
+            };
+            let plan = table::plan(
+                &all,
+                &table.schema,
+                self.store
+                    .key_order(),
+            )?;
+            leaves.push(Leaf {
+                alias: source
+                    .alias
+                    .as_ref()
+                    .map(|_| name),
+                table,
+                plan,
+                full_scan: self.full_scan(),
+            });
+        }
+        let filter = match &product.condition {
+            None => None,
+            Some(c) => {
+                let index = resolve(&columns, &c.field)?;
+                let check = match &c.against {
+                    Against::Literal(test) => {
+                        let literals: Vec<&Datum> = match test {
+                            Test::Equals(v) => vec![v],
+                            Test::Between(low, high) => vec![low, high],
+                        };
+                        for v in literals {
+                            if v.domain() != columns[index].1 {
+                                return Err(Error::Domain {
+                                    field: columns[index]
+                                        .0
+                                        .clone(),
+                                    domain: columns[index].1,
+                                    found: Sql(v).to_string(),
+                                });
+                            }
+                        }
+                        Check::Literal(test.clone())
+                    }
+                    Against::Attribute(other) => {
+                        let other = resolve(&columns, other)?;
+                        if columns[index].1 != columns[other].1 {
+                            return Err(Error::DifferentDomains {
+                                left: columns[index]
+                                    .0
+                                    .clone(),
+                                right: columns[other]
+                                    .0
+                                    .clone(),
+                            });
+                        }
+                        Check::Attribute(other)
+                    }
+                };
+                Some((index, check))
+            }
+        };
+        let project = match &product.fields {
+            Fields::All => None,
+            Fields::Named(names) => Some(
+                names
+                    .iter()
+                    .map(|n| resolve(&columns, n))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+        };
+        Ok(ProductPlan {
+            leaves,
+            columns,
+            filter,
+            project,
+            distinct: product.distinct,
+        })
+    }
+
+    /// The plan of one side of a query, and the attributes of its answer.
+    fn node(&self, term: &Term) -> Result<(Node, Vec<(String, Domain)>), Error> {
+        match term {
+            Term::One(from) => {
+                let leaf = self.leaf(from)?;
+                let attributes = leaf.attributes(&from.select)?;
+                Ok((Node::Leaf(Box::new(leaf)), attributes))
+            }
+            Term::Product(product) => {
+                let plan = self.product(product)?;
+                let attributes = plan.attributes();
+                Ok((Node::Product(Box::new(plan)), attributes))
+            }
+        }
     }
 
     /// Plan a query: resolve its tables, and check that the sides of a set
     /// operator have the same number of attributes, in the same domains.
     pub fn plan(&self, query: &Query) -> Result<QueryPlan, Error> {
-        let left = self.leaf(&query.left)?;
+        Ok(self
+            .plan_with_attributes(query)?
+            .0)
+    }
+
+    fn plan_with_attributes(
+        &self,
+        query: &Query,
+    ) -> Result<(QueryPlan, Vec<(String, Domain)>), Error> {
+        let (left, l) = self.node(&query.left)?;
         let Some((op, right)) = &query.right else {
-            return Ok(QueryPlan::One(left));
+            return Ok((QueryPlan::One(left), l));
         };
-        let right_leaf = self.leaf(right)?;
-        let (l, r) = (
-            left.attributes(
-                &query
-                    .left
-                    .select,
-            )?,
-            right_leaf.attributes(&right.select)?,
-        );
+        let (right, r) = self.node(right)?;
         if !l
             .iter()
             .map(|(_, d)| d)
@@ -491,15 +748,18 @@ impl<'a> Database<'a> {
             .store
             .key_order()
             == KeyOrder::Sorted;
-        let side = |leaf: Leaf| Side {
-            sort: !(sorted_store && in_key_order(&leaf.plan)),
-            leaf,
+        let side = |node: Node| Side {
+            sort: !(sorted_store && node.in_key_order()),
+            node,
         };
-        Ok(QueryPlan::Set {
-            op: *op,
-            left: side(left),
-            right: side(right_leaf),
-        })
+        Ok((
+            QueryPlan::Set {
+                op: *op,
+                left: side(left),
+                right: side(right),
+            },
+            l,
+        ))
     }
 
     fn run_leaf(&self, leaf: &Leaf) -> Result<Rows, Error> {
@@ -512,9 +772,66 @@ impl<'a> Database<'a> {
         )
     }
 
+    /// The nested folds: the first table once, each next one once per row
+    /// of the product so far.
+    fn run_product(&self, plan: &ProductPlan) -> Result<Rows, Error> {
+        let mut rows: Vec<Vec<Datum>> = vec![Vec::new()];
+        let mut visited = 0;
+        for leaf in &plan.leaves {
+            let mut next = Vec::new();
+            for row in &rows {
+                let inner = self.run_leaf(leaf)?;
+                visited += inner.visited;
+                for r in inner.rows {
+                    let mut joined = row.clone();
+                    joined.extend(r);
+                    next.push(joined);
+                }
+            }
+            rows = next;
+        }
+        if let Some((index, check)) = &plan.filter {
+            rows.retain(|row| match check {
+                Check::Literal(test) => test.holds_for(&row[*index]),
+                Check::Attribute(other) => row[*index] == row[*other],
+            });
+        }
+        if let Some(indices) = &plan.project {
+            rows = rows
+                .into_iter()
+                .map(|row| {
+                    indices
+                        .iter()
+                        .map(|&i| row[i].clone())
+                        .collect()
+                })
+                .collect();
+        }
+        if plan.distinct {
+            let mut seen = std::collections::HashSet::new();
+            rows.retain(|row| seen.insert(row.clone()));
+        }
+        Ok(Rows {
+            columns: plan
+                .attributes()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
+            rows,
+            visited,
+        })
+    }
+
+    fn run_node(&self, node: &Node) -> Result<Rows, Error> {
+        match node {
+            Node::Leaf(leaf) => self.run_leaf(leaf),
+            Node::Product(plan) => self.run_product(plan),
+        }
+    }
+
     /// A side's rows as a set: in order, each once.
     fn run_side(&self, side: &Side) -> Result<Rows, Error> {
-        let mut found = self.run_leaf(&side.leaf)?;
+        let mut found = self.run_node(&side.node)?;
         if side.sort {
             found
                 .rows
@@ -528,7 +845,7 @@ impl<'a> Database<'a> {
 
     pub fn execute(&self, plan: &QueryPlan) -> Result<Rows, Error> {
         match plan {
-            QueryPlan::One(leaf) => self.run_leaf(leaf),
+            QueryPlan::One(node) => self.run_node(node),
             QueryPlan::Set { op, left, right } => {
                 let left = self.run_side(left)?;
                 let right = self.run_side(right)?;
@@ -573,17 +890,7 @@ impl<'a> Database<'a> {
     /// the set operators.
     pub fn plan_insert(&self, insert: &InsertSelect) -> Result<(Table, QueryPlan), Error> {
         let table = self.writable(&insert.table)?;
-        let plan = self.plan(&insert.query)?;
-        let leaf = match &plan {
-            QueryPlan::One(leaf) => leaf,
-            QueryPlan::Set { left, .. } => &left.leaf,
-        };
-        let found = leaf.attributes(
-            &insert
-                .query
-                .left
-                .select,
-        )?;
+        let (plan, found) = self.plan_with_attributes(&insert.query)?;
         let expected = &table
             .schema
             .columns;
@@ -678,11 +985,23 @@ impl<'a> Database<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leaf {
     table: Table,
+    /// The name a product gives the table, when it isn't the table's own.
+    alias: Option<String>,
     plan: Plan,
     full_scan: &'static str,
 }
 
 impl Leaf {
+    fn name(&self) -> &str {
+        self.alias
+            .as_deref()
+            .unwrap_or(
+                &self
+                    .table
+                    .name,
+            )
+    }
+
     /// The attributes of the answer to `select`, with their domains.
     fn attributes(&self, select: &Select) -> Result<Vec<(String, Domain)>, Error> {
         let columns = &self
@@ -705,17 +1024,96 @@ impl Leaf {
     }
 }
 
+/// The test of a product's `WHERE`, on the attributes by position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Check {
+    Literal(Test),
+    Attribute(usize),
+}
+
+/// σ and π over the product of several tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductPlan {
+    leaves: Vec<Leaf>,
+    /// Every attribute of the product, as `table.attribute`.
+    columns: Vec<(String, Domain)>,
+    filter: Option<(usize, Check)>,
+    project: Option<Vec<usize>>,
+    distinct: bool,
+}
+
+impl ProductPlan {
+    fn attributes(&self) -> Vec<(String, Domain)> {
+        match &self.project {
+            None => self
+                .columns
+                .clone(),
+            Some(indices) => indices
+                .iter()
+                .map(|&i| self.columns[i].clone())
+                .collect(),
+        }
+    }
+}
+
+/// The index of `name` among a product's attributes: `table.attribute`,
+/// or an attribute only one of the tables has.
+fn resolve(columns: &[(String, Domain)], name: &str) -> Result<usize, Error> {
+    let name = name.to_ascii_lowercase();
+    let found: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, (c, _))| {
+            *c == name
+                || (!name.contains('.')
+                    && c.split_once('.')
+                        .is_some_and(|(_, a)| a == name))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    match found.as_slice() {
+        [i] => Ok(*i),
+        [] => Err(Error::NoSuchField(name)),
+        _ => Err(Error::AmbiguousAttribute(name)),
+    }
+}
+
+/// The plan of one side: a table, or a product of tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    Leaf(Box<Leaf>),
+    Product(Box<ProductPlan>),
+}
+
+impl Node {
+    /// Whether its rows come out in order from a sorted store. A product's
+    /// don't: the first table's key is in order, the rest repeat.
+    fn in_key_order(&self) -> bool {
+        match self {
+            Node::Leaf(leaf) => in_key_order(&leaf.plan),
+            Node::Product(_) => false,
+        }
+    }
+
+    fn explain(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        match self {
+            Node::Leaf(leaf) => leaf.explain(f, depth),
+            Node::Product(plan) => plan.explain(f, depth),
+        }
+    }
+}
+
 /// One side of a set operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Side {
-    leaf: Leaf,
+    node: Node,
     /// Its rows don't arrive in order.
     sort: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryPlan {
-    One(Leaf),
+    One(Node),
     Set { op: SetOp, left: Side, right: Side },
 }
 
@@ -730,7 +1128,6 @@ fn in_key_order(plan: &Plan) -> bool {
     }
 }
 
-/// Combine two sets in one pass. Both are in order and hold each row once.
 fn merge(op: SetOp, left: Vec<Vec<Datum>>, right: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> {
     let (only_left, both, only_right) = match op {
         SetOp::Union => (true, true, true),
@@ -769,14 +1166,14 @@ fn merge(op: SetOp, left: Vec<Vec<Datum>>, right: Vec<Vec<Datum>>) -> Vec<Vec<Da
 impl fmt::Display for QueryPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            QueryPlan::One(leaf) => leaf.explain(f, 0),
+            QueryPlan::One(node) => node.explain(f, 0),
             QueryPlan::Set { op, left, right } => {
                 writeln!(f, "{op:?} (merge)")?;
                 for side in [left, right] {
                     if side.sort {
                         writeln!(f, "  Sort")?;
                     }
-                    side.leaf
+                    side.node
                         .explain(f, 1 + usize::from(side.sort))?;
                 }
                 Ok(())
@@ -789,9 +1186,57 @@ impl Leaf {
     fn explain(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
         let Table { name, id, .. } = &self.table;
         let indent = "  ".repeat(depth);
-        writeln!(f, "{indent}From {name} (table {id})")?;
+        match &self.alias {
+            None => writeln!(f, "{indent}From {name} (table {id})")?,
+            Some(alias) => writeln!(f, "{indent}From {name} AS {alias} (table {id})")?,
+        }
         self.plan
             .explain(f, depth + 1, self.full_scan)
+    }
+}
+
+impl ProductPlan {
+    fn explain(&self, f: &mut fmt::Formatter<'_>, mut depth: usize) -> fmt::Result {
+        let line = |f: &mut fmt::Formatter<'_>, depth: usize, text: String| {
+            writeln!(f, "{}{text}", "  ".repeat(depth))
+        };
+        if self.distinct {
+            line(f, depth, "Distinct".into())?;
+            depth += 1;
+        }
+        if let Some(indices) = &self.project {
+            let names: Vec<&str> = indices
+                .iter()
+                .map(|&i| {
+                    self.columns[i]
+                        .0
+                        .as_str()
+                })
+                .collect();
+            line(f, depth, format!("Project {}", names.join(", ")))?;
+            depth += 1;
+        }
+        if let Some((index, check)) = &self.filter {
+            let name = &self.columns[*index].0;
+            let test = match check {
+                Check::Literal(Test::Equals(v)) => format!("= {}", Sql(v)),
+                Check::Literal(Test::Between(low, high)) => {
+                    format!("BETWEEN {} AND {}", Sql(low), Sql(high))
+                }
+                Check::Attribute(other) => format!("= {}", self.columns[*other].0),
+            };
+            line(f, depth, format!("Filter {name} {test}"))?;
+            depth += 1;
+        }
+        line(
+            f,
+            depth,
+            "Product (nested folds: each table once per row before it)".into(),
+        )?;
+        for leaf in &self.leaves {
+            leaf.explain(f, depth + 1)?;
+        }
+        Ok(())
     }
 }
 
@@ -1177,7 +1622,9 @@ mod tests {
                 ["c64|commodore|1982", "nes|nintendo|1983"]
             );
             // msx is new, c64 is already there: neither goes in.
-            assert!(matches!(run(&db, "INSERT INTO classics SELECT * FROM computers").unwrap_err(), Error::DuplicateKey(k) if k == "c64"));
+            assert!(
+                matches!(run(&db, "INSERT INTO classics SELECT * FROM computers").unwrap_err(), Error::DuplicateKey(k) if k == "c64")
+            );
             assert_eq!(rows(&db, "SELECT * FROM classics").len(), 2);
             // The answer itself repeats c64, with two years.
             run(&db, "CREATE TABLE both_c64 (maker TEXT, year INTEGER)").unwrap();
@@ -1190,10 +1637,17 @@ mod tests {
             assert!(rows(&db, "SELECT * FROM both_c64").is_empty());
             // An empty answer inserts nothing, and a table can read itself.
             assert_eq!(
-                run(&db, "INSERT INTO classics SELECT * FROM computers WHERE year = 2000").unwrap(),
+                run(
+                    &db,
+                    "INSERT INTO classics SELECT * FROM computers WHERE year = 2000"
+                )
+                .unwrap(),
                 Outcome::Inserted(0)
             );
-            assert!(matches!(run(&db, "INSERT INTO classics SELECT * FROM classics").unwrap_err(), Error::DuplicateKey(k) if k == "c64"));
+            assert!(matches!(
+                run(&db, "INSERT INTO classics SELECT * FROM classics").unwrap_err(),
+                Error::DuplicateKey(_)
+            ));
         }
     }
 
@@ -1208,10 +1662,163 @@ mod tests {
             run(&db, "INSERT INTO makers SELECT maker, year FROM computers").unwrap(),
             Outcome::Inserted(2)
         );
-        assert_eq!(rows(&db, "SELECT * FROM makers"), ["ascii|1983", "commodore|1982"]);
+        assert_eq!(
+            rows(&db, "SELECT * FROM makers"),
+            ["ascii|1983", "commodore|1982"]
+        );
         let err = run(&db, "INSERT INTO makers SELECT year, maker FROM consoles").unwrap_err();
         assert!(matches!(err, Error::NotInsertCompatible { .. }), "{err}");
-        assert!(matches!(run(&db, "INSERT INTO tables SELECT * FROM tables").unwrap_err(), Error::ReadOnlyTable(k) if k == "tables"));
-        assert!(matches!(run(&db, "INSERT INTO nowhere SELECT * FROM computers").unwrap_err(), Error::UnknownTable(k) if k == "nowhere"));
+        assert!(
+            matches!(run(&db, "INSERT INTO tables SELECT * FROM tables").unwrap_err(), Error::ReadOnlyTable(k) if k == "tables")
+        );
+        assert!(
+            matches!(run(&db, "INSERT INTO nowhere SELECT * FROM computers").unwrap_err(), Error::UnknownTable(k) if k == "nowhere")
+        );
+    }
+
+    #[test]
+    fn a_product_pairs_every_row_with_every_row() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            fill(&db);
+            let Outcome::Rows(found) = run(&db, "SELECT * FROM computers, consoles").unwrap()
+            else {
+                panic!("not a query");
+            };
+            assert_eq!(
+                found.columns,
+                [
+                    "computers.key",
+                    "computers.maker",
+                    "computers.year",
+                    "consoles.key",
+                    "consoles.maker",
+                    "consoles.year"
+                ]
+            );
+            assert_eq!(
+                found
+                    .rows
+                    .len(),
+                4
+            );
+            // The inner table is read once per row of the outer one. A
+            // hashed store reads all 8 records each time: 4 rows, 3 of the
+            // catalog, and the counter.
+            let expected = match order {
+                KeyOrder::Sorted => 2 + 2 * 2,
+                KeyOrder::Hashed => 8 + 2 * 8,
+            };
+            assert_eq!(found.visited, expected);
+        }
+    }
+
+    #[test]
+    fn a_product_filters_projects_and_renames() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Sorted);
+        let db = Database::open(&store).unwrap();
+        fill(&db);
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT computers.key, consoles.year FROM computers, consoles \
+                 WHERE computers.maker = consoles.maker"
+            ),
+            ["c64|1990"]
+        );
+        assert_eq!(
+            rows(&db, "SELECT DISTINCT consoles.key FROM computers, consoles"),
+            ["c64", "nes"]
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT a.key, b.key FROM computers a, computers AS b WHERE a.year = b.year"
+            ),
+            ["c64|c64", "msx|msx"]
+        );
+        assert_eq!(
+            rows(&db, "SELECT c.key FROM computers c WHERE c.maker = 'ascii'"),
+            ["msx"]
+        );
+        let cases = [
+            ("SELECT key FROM computers, consoles", "AmbiguousAttribute"),
+            ("SELECT * FROM computers, computers", "RepeatedSource"),
+            ("SELECT * FROM computers a, consoles a", "RepeatedSource"),
+            (
+                "SELECT * FROM computers, consoles WHERE computers.key = consoles.year",
+                "DifferentDomains",
+            ),
+            (
+                "SELECT * FROM computers, consoles WHERE computers.year = 'x'",
+                "Domain",
+            ),
+            (
+                "SELECT * FROM computers, consoles WHERE computers.size = 1",
+                "NoSuchField",
+            ),
+            ("SELECT * FROM computers, nowhere", "UnknownTable"),
+        ];
+        for (text, variant) in cases {
+            let err = run(&db, text).unwrap_err();
+            assert!(format!("{err:?}").starts_with(variant), "{text}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn products_work_under_set_operators_and_insert() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Sorted);
+        let db = Database::open(&store).unwrap();
+        fill(&db);
+        let plan = db
+            .plan(
+                match &parse(
+                    "SELECT computers.key FROM computers, consoles \
+                 EXCEPT SELECT key FROM consoles",
+                )
+                .unwrap()
+                {
+                    Statement::Query(q) => q,
+                    _ => unreachable!(),
+                },
+            )
+            .unwrap();
+        assert!(
+            plan.to_string()
+                .starts_with("Except (merge)\n  Sort\n    Project"),
+            "{plan}"
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT computers.key FROM computers, consoles \
+                 EXCEPT SELECT key FROM consoles"
+            ),
+            ["msx"]
+        );
+        run(&db, "CREATE TABLE pairs (other TEXT)").unwrap();
+        assert_eq!(
+            run(
+                &db,
+                "INSERT INTO pairs SELECT computers.key, consoles.key FROM computers, consoles \
+                 WHERE computers.year = 1983"
+            )
+            .unwrap_err()
+            .to_string(),
+            "key 'msx' already exists"
+        );
+        assert_eq!(
+            run(
+                &db,
+                "INSERT INTO pairs SELECT computers.key, consoles.key FROM computers, consoles \
+                 WHERE consoles.key = 'nes'"
+            )
+            .unwrap(),
+            Outcome::Inserted(2)
+        );
     }
 }

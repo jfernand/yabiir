@@ -16,7 +16,8 @@ doesn't have it.
 `computers` has eleven rows, and `wanted` has two years:#footnote[The program is
 #repo("book/code/ch13/src/main.rs"), the `sql` of @ch-foreign-keys. Every run in this chapter is from
 #repo("book/code/ch13/run.sh"), and its output is in #repo("book/code/ch13/division.txt"). The code is
-in #repo("crates/yabiir-sql/src/catalog.rs").]
+in #repo("crates/yabiir-sql/src/catalog.rs"). The programs of this chapter run every subquery once per
+row, even where @ch-semi-join's planner would do less.]
 
 #table(
   columns: (auto, auto, auto),
@@ -118,10 +119,10 @@ answer is different for each row of `c`. These are the computers whose maker sol
 #output(title: "$ sql DIR \"SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = 1985)\" --sorted", size: 6.8pt)[```
 plan:
   Project c.key
-    Filter EXISTS (subquery 1), each subquery once per row
+    Filter EXISTS (subquery 1)
       From computers AS c (table 1)
         FullScan (scan: the table's keys)
-      Subquery 1
+      Subquery 1 (run once per row, to its end)
         Filter d.maker = c.maker AND d.year = 1985
           From computers AS d (table 1)
             FullScan (scan: the table's keys)
@@ -148,14 +149,14 @@ there's no computer of that maker from that year:
 plan:
   Distinct
     Project c.maker
-      Filter NOT EXISTS (subquery 1), each subquery once per row
+      Filter NOT EXISTS (subquery 1)
         From computers AS c (table 1)
           FullScan (scan: the table's keys)
-        Subquery 1
-          Filter NOT EXISTS (subquery 1), each subquery once per row
+        Subquery 1 (run once per row, to its end)
+          Filter NOT EXISTS (subquery 1)
             From wanted AS w (table 2)
               FullScan (scan: the table's keys)
-            Subquery 1
+            Subquery 1 (run once per row, to its end)
               Filter d.maker = c.maker AND d.year = w.year
                 From computers AS d (table 1)
                   FullScan (scan: the table's keys)
@@ -219,14 +220,15 @@ every scan is a fold over the whole store, so both read more.
 
 Some of that is yabiir-sql being simple, and a better planner would cut it down:
 
-- *An `EXISTS` subquery runs to its end.* One row is enough to answer it, and a planner that stops at
-  the first is computing a _semi-join_: the rows of one table that have a match in the other.
+- *An `EXISTS` subquery runs to its end.* One row is enough to answer it. What it computes is a
+  _semi-join_: the rows of one table that have a match in the other.
 - *The subqueries scan every row.* `d.maker = c.maker` is an equality between two tables, the join
   of @ch-join, hidden inside a subquery. A planner that turns `NOT EXISTS` into an _anti-join_ (the
-  rows with no match) can choose a lookup or a merge for it.
+  rows with no match) can choose a lookup for it, or run the subquery once.
 
-What it can't change is the shape of the question. "For all" is written as two negations around a
-correlated subquery, and the planner has to see a division in it to run it as one.
+@ch-semi-join does both, for the subqueries it can. What it can't change is the shape of the question.
+"For all" is written as two negations around a correlated subquery, and the planner has to see a
+division in it to run it as one.
 
 That's division: "for all", as an operator, and as SQL spells it without one.
 
@@ -243,7 +245,6 @@ That's division: "for all", as an operator, and as SQL spells it without one.
 )
 
 #todo(
-  [Stop an `EXISTS` subquery at its first row (a semi-join), and plan `NOT EXISTS` as an anti-join.],
   [`IN (subquery)` and `NOT IN`, and why `NOT IN` is the one @app-bags warns about.],
   [A subquery in `FROM`, so the algebra's expression for ÷ runs as written.],
   [Check what SQL implementations make of the double `NOT EXISTS`: whether any recognizes it as division.],

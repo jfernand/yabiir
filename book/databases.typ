@@ -34,6 +34,7 @@
 #include "chapters/11-join.typ"
 #include "chapters/12-foreign-keys.typ"
 #include "chapters/13-division.typ"
+#include "chapters/14-semi-joins.typ"
 
 #appendices[
 #include "chapters/A-bags-and-nulls.typ"

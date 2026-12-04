@@ -15,7 +15,8 @@ fn main() {
         _ => panic!("{usage}"),
     };
     let mut key_order = KeyOrder::Hashed;
-    let mut join = None;
+    // Subqueries run once per row, as Chapter 13 describes; --join changes that.
+    let mut join = Some(JoinMethod::Product);
     for flag in &args[2..] {
         match flag.as_str() {
             "--sorted" => key_order = KeyOrder::Sorted,

@@ -1,0 +1,135 @@
+$ sql DIR "SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.key = c.key)" --sorted --join=product
+plan:
+  Project c.key
+    Filter EXISTS (subquery 1)
+      From computers AS c (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1 (run once per row, to its end)
+        Filter k.key = c.key
+          From consoles AS k (table 3)
+            FullScan (scan: the table's keys)
+ c.key
+-------
+ c64
+(1 row)
+rows visited: 44
+
+$ sql DIR "SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.key = c.key)" --sorted
+plan:
+  Project c.key
+    Filter EXISTS (subquery 1)
+      From computers AS c (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1 (semi-join by lookup)
+        From consoles AS k (table 3)
+          Get c.key (get: one lookup per row)
+ c.key
+-------
+ c64
+(1 row)
+rows visited: 12
+
+$ sql DIR "SELECT c.key FROM computers c WHERE NOT EXISTS (SELECT * FROM consoles k WHERE k.maker = c.maker)" --sorted
+plan:
+  Project c.key
+    Filter NOT EXISTS (subquery 1)
+      From computers AS c (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1 (hash anti-join on k.maker = c.maker: run once)
+        From consoles AS k (table 3)
+          FullScan (scan: the table's keys)
+ c.key
+-------------
+ apple-ii
+ apple-iii
+ mac
+ ql
+ zx-spectrum
+(5 rows)
+rows visited: 14
+
+$ sql DIR "SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = 1985)" --sorted
+plan:
+  Project c.key
+    Filter EXISTS (subquery 1)
+      From computers AS c (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1 (hash semi-join on d.maker = c.maker: run once)
+        Filter d.year = 1985
+          From computers AS d (table 1)
+            FullScan (scan: the table's keys)
+ c.key
+-----------
+ amiga
+ atari-400
+ atari-800
+ atari-st
+ c64
+ pet
+(6 rows)
+rows visited: 22
+
+$ sql DIR "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE NOT EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))" --sorted
+plan:
+  Distinct
+    Project c.maker
+      Filter NOT EXISTS (subquery 1)
+        From computers AS c (table 1)
+          FullScan (scan: the table's keys)
+        Subquery 1 (run once per row, to its end)
+          Filter NOT EXISTS (subquery 1)
+            From wanted AS w (table 2)
+              FullScan (scan: the table's keys)
+            Subquery 1 (hash anti-join on d.maker, d.year = c.maker, w.year: run once)
+              From computers AS d (table 1)
+                FullScan (scan: the table's keys)
+ c.maker
+-----------
+ commodore
+(1 row)
+rows visited: 44
+
+$ sql DIR "SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.maker = c.maker AND c.year = 1979)" --sorted
+plan:
+  Project c.key
+    Filter EXISTS (subquery 1)
+      From computers AS c (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1 (run once per row, to its end)
+        Filter k.maker = c.maker AND c.year = 1979
+          From consoles AS k (table 3)
+            FullScan (scan: the table's keys)
+ c.key
+-----------
+ atari-400
+ atari-800
+(2 rows)
+rows visited: 44
+
+$ sql DIR "SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.key = c.key)"
+plan:
+  Project c.key
+    Filter EXISTS (subquery 1)
+      From computers AS c (table 1)
+        FullScan (fold: every row of every table)
+      Subquery 1 (semi-join by lookup)
+        From consoles AS k (table 3)
+          Get c.key (get: one lookup per row)
+ c.key
+-------
+ c64
+(1 row)
+rows visited: 22
+
+$ semi-cost DIR
+SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE NOT EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))
+SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.key = c.key)
+  rows query     how         answer       read        ms
+   366 division  per row         66     269010    1661.3
+   366 division  semi-join       66       1464      28.2
+   366 by key    per row         36      13542     156.5
+   366 by key    semi-join       36        402       5.3
+  3666 division  semi-join      666      14664      98.0
+  3666 by key    semi-join      366       4032      44.8
+ 36666 division  semi-join     6666     146664     462.4
+ 36666 by key    semi-join     3666      40332     126.6

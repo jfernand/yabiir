@@ -66,10 +66,10 @@ rows visited: 11
 $ sql DIR "SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = 1985)" --sorted
 plan:
   Project c.key
-    Filter EXISTS (subquery 1), each subquery once per row
+    Filter EXISTS (subquery 1)
       From computers AS c (table 1)
         FullScan (scan: the table's keys)
-      Subquery 1
+      Subquery 1 (run once per row, to its end)
         Filter d.maker = c.maker AND d.year = 1985
           From computers AS d (table 1)
             FullScan (scan: the table's keys)
@@ -88,14 +88,14 @@ $ sql DIR "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * F
 plan:
   Distinct
     Project c.maker
-      Filter NOT EXISTS (subquery 1), each subquery once per row
+      Filter NOT EXISTS (subquery 1)
         From computers AS c (table 1)
           FullScan (scan: the table's keys)
-        Subquery 1
-          Filter NOT EXISTS (subquery 1), each subquery once per row
+        Subquery 1 (run once per row, to its end)
+          Filter NOT EXISTS (subquery 1)
             From wanted AS w (table 2)
               FullScan (scan: the table's keys)
-            Subquery 1
+            Subquery 1 (run once per row, to its end)
               Filter d.maker = c.maker AND d.year = w.year
                 From computers AS d (table 1)
                   FullScan (scan: the table's keys)
@@ -129,14 +129,14 @@ $ sql DIR "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * F
 plan:
   Distinct
     Project c.maker
-      Filter NOT EXISTS (subquery 1), each subquery once per row
+      Filter NOT EXISTS (subquery 1)
         From computers AS c (table 1)
           FullScan (scan: the table's keys)
-        Subquery 1
-          Filter NOT EXISTS (subquery 1), each subquery once per row
+        Subquery 1 (run once per row, to its end)
+          Filter NOT EXISTS (subquery 1)
             From wanted AS w (table 2)
               FullScan (scan: the table's keys)
-            Subquery 1
+            Subquery 1 (run once per row, to its end)
               Filter d.maker = c.maker AND d.year = w.year
                 From computers AS d (table 1)
                   FullScan (scan: the table's keys)

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use yabiir::{Bitcask, Engine, KeyOrder, Options};
-use yabiir_sql::catalog::{Database, Outcome, parse};
+use yabiir_sql::catalog::{Database, JoinMethod, Outcome, parse};
 
 const DIVIDE: &str = "SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted";
 const NOT_EXISTS: &str = "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS \
@@ -24,7 +24,8 @@ fn run(db: &Database, text: &str) -> Outcome {
 
 fn measure(dir: &Path, key_order: KeyOrder, n: usize) {
     let store = Engine::open(dir, Options { key_order, ..Options::default() }).unwrap();
-    let db = Database::open(&store).unwrap();
+    // Subqueries run once per row: no semi-joins (Chapter 14).
+    let db = Database::open(&store).unwrap().with_join(JoinMethod::Product);
     run(&db, "CREATE TABLE computers (maker TEXT, year INTEGER)");
     run(&db, "CREATE TABLE wanted (year INTEGER)");
     let makers = n / 4;

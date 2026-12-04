@@ -45,7 +45,10 @@
 // ─── FONT STACKS ───────────────────────────────────────────
 #let font-display = "Barlow"          // Barlow Condensed, stretch 75%
 #let font-body    = "Space Grotesk"
-#let font-mono    = "IBM Plex Mono"
+// JetBrains Mono's cap height is taller than IBM Plex Mono's, which the
+// code was laid out with. Every monospace text sets top-edge: 0.698em, Plex
+// Mono's cap height, so code keeps the old line pitch and page count.
+#let font-mono    = ("JetBrains Mono", "DejaVu Sans Mono")
 #let font-math    = "DejaVu Math TeX Gyre"
 
 #let PAGE-MARGIN = 20mm
@@ -60,15 +63,15 @@
 
 // Label / UI — mono, uppercase, widest tracking
 #let label(fill: brand-deep, size: 7pt, body) = text(
-  font: font-mono, weight: 500, size: size, fill: fill, tracking: 1.4pt,
+  font: font-mono, top-edge: 0.698em, weight: 500, size: size, fill: fill, tracking: 1.4pt,
 )[#upper(body)]
 
 #let label-sm(fill: fg-muted, body) = text(
-  font: font-mono, weight: 500, size: 5.8pt, fill: fill, tracking: 1.2pt,
+  font: font-mono, top-edge: 0.698em, weight: 500, size: 5.8pt, fill: fill, tracking: 1.2pt,
 )[#upper(body)]
 
 // Inline code
-#let cd(body) = text(font: font-mono, size: 8.2pt, fill: c-ink)[#body]
+#let cd(body) = text(font: font-mono, top-edge: 0.698em, size: 8.2pt, fill: c-ink)[#body]
 
 // ISSS-native emphasis (Space Grotesk ships no italic)
 #let key(body) = text(weight: 700, fill: fg-primary)[#body]
@@ -98,7 +101,7 @@
       width: 100%, fill: c-ink, inset: (x: 10pt, y: 10pt),
       radius: 0pt, breakable: false, above: 0pt,
     )[
-      #set text(font: font-mono, size: 7.8pt, fill: c-paper)
+      #set text(font: font-mono, top-edge: 0.698em, size: 7.8pt, fill: c-paper)
       #set par(leading: 0.62em, justify: false)
       #body
     ]
@@ -224,7 +227,7 @@
           label-sm[#author — #date],
           // Zero-pad to two digits. `display("01")` would render page 10
           // as "010", since the pattern repeats rather than widening.
-          text(font: font-mono, weight: 600, size: 8pt, fill: fg-primary)[
+          text(font: font-mono, top-edge: 0.698em, weight: 600, size: 8pt, fill: fg-primary)[
             #context {
               let n = counter(page).get().first()
               if n < 10 { "0" + str(n) } else { str(n) }
@@ -247,10 +250,14 @@
   set enum(indent: 6pt, body-indent: 6pt, spacing: 0.72em)
   show list.item: it => block(inset: (left: 0pt))[#it]
 
+  // All raw text: the line pitch of font-mono's comment. A set rule, so it
+  // can't re-fire the way a show rule would.
+  show raw: set text(font: font-mono, top-edge: 0.698em)
+
   // Inline raw
   show raw.where(block: false): it => box(
     fill: bg-sunken, inset: (x: 2.6pt, y: 1pt), outset: (y: 2.4pt), radius: 0pt,
-    text(font: font-mono, size: 8.1pt, fill: c-ink)[#it],
+    text(font: font-mono, top-edge: 0.698em, size: 8.1pt, fill: c-ink)[#it],
   )
 
   // NOTE: there is deliberately no `show raw.where(block: true)` rule here.
@@ -270,7 +277,7 @@
         block(fill: brand-primary, inset: (x: 7pt, y: 4pt))[
           // Zero-pad to two digits without the "010" that display("01")
           // produces once the counter reaches 10.
-          #text(font: font-mono, weight: 600, size: 9pt, fill: c-black)[
+          #text(font: font-mono, top-edge: 0.698em, weight: 600, size: 9pt, fill: c-black)[
             #context {
               let n = counter(heading).get().first()
               if n < 10 { "0" + str(n) } else { str(n) }
@@ -322,9 +329,9 @@
       [#label-sm(fill: c-steel-500)[#if credit != none [Credit] else [Author]] \ #v(2pt)
        #text(size: 9pt, fill: c-paper, weight: 500)[#if credit != none { credit } else { author }]],
       [#label-sm(fill: c-steel-500)[Contact] \ #v(2pt)
-       #text(font: font-mono, size: 8pt, fill: c-paper)[#contact]],
+       #text(font: font-mono, top-edge: 0.698em, size: 8pt, fill: c-paper)[#contact]],
       [#label-sm(fill: c-steel-500)[Issued] \ #v(2pt)
-       #text(font: font-mono, size: 8pt, fill: c-paper)[#date]],
+       #text(font: font-mono, top-edge: 0.698em, size: 8pt, fill: c-paper)[#date]],
     )
   ])
 

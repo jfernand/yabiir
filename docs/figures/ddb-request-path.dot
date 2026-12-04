@@ -5,8 +5,8 @@
 digraph path {
   graph [bgcolor="transparent", rankdir=TB, nodesep=0.3, ranksep=0.35, pad=0.05, compound=true];
   node  [shape=box, style="filled", fillcolor="#FAFAF8", color="#3A3A3A", penwidth=0.9,
-         fontname="IBM Plex Mono", fontsize=8.5, fontcolor="#1A1A1A", margin="0.09,0.05"];
-  edge  [color="#3A3A3A", penwidth=0.9, arrowsize=0.55, fontname="IBM Plex Mono", fontsize=7, fontcolor="#4A4A4A"];
+         fontname="JetBrains Mono", fontsize=8.5, fontcolor="#1A1A1A", margin="0.09,0.05"];
+  edge  [color="#3A3A3A", penwidth=0.9, arrowsize=0.55, fontname="JetBrains Mono", fontsize=7, fontcolor="#4A4A4A"];
 
   app    [label="application\nPutItem(k, item)", shape=box, style="rounded,filled"];
   router [label="request router\nauth (cached IAM/KMS)\nGAC tokens"];
@@ -14,7 +14,7 @@ digraph path {
 
   subgraph cluster_group {
     label="replication group for k's partition: three AZs, Multi-Paxos";
-    fontname="IBM Plex Mono"; fontsize=7.5; fontcolor="#4A4A4A";
+    fontname="JetBrains Mono"; fontsize=7.5; fontcolor="#4A4A4A";
     color="#888888"; style="dashed";
     leader [label="leader (AZ 1)\nWAL + B-tree", fillcolor="#FFE280", color="#C98A00", penwidth=1.4];
     f1     [label="replica (AZ 2)\nWAL + B-tree"];

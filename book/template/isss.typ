@@ -58,7 +58,10 @@
 
 #let font-display = ("Barlow",)
 #let font-body    = ("Space Grotesk", "Hanken Grotesk")
-#let font-mono    = ("IBM Plex Mono", "DejaVu Sans Mono")
+// JetBrains Mono's cap height is taller than IBM Plex Mono's, which the
+// code was laid out with. Every monospace text sets top-edge: 0.698em, Plex
+// Mono's cap height, so code keeps the old line pitch and page count.
+#let font-mono    = ("JetBrains Mono", "DejaVu Sans Mono")
 
 // Modular scale (1.25) anchored at 10pt body
 #let ts = (xs: 6.4pt, sm: 8pt, base: 10pt, md: 12.5pt, lg: 15.6pt,
@@ -72,7 +75,7 @@
 
 // Mono "kicker" / label helper
 #let kicker(body, fill: c.amber-txt, size: ts.sm) = text(
-  font: font-mono, size: size, weight: 500, fill: fill,
+  font: font-mono, top-edge: 0.698em, size: size, weight: 500, fill: fill,
   tracking: 0.15em, upper(body),
 )
 
@@ -81,7 +84,7 @@
 // Version tag: #since("0.6")  →  [yabiir 0.6+]
 #let since(v, suffix: "+") = box(baseline: 15%,
   box(stroke: 0.75pt + c.amber-600, fill: pv(c.amber-100, none), inset: (x: 3pt, y: 1.5pt), outset: (y: 0.5pt),
-    text(font: font-mono, size: 0.72em, weight: 600, fill: c.amber-txt)[yabiir #v#suffix]))
+    text(font: font-mono, top-edge: 0.698em, size: 0.72em, weight: 600, fill: c.amber-txt)[yabiir #v#suffix]))
 
 // ─── Spread-aware placement for code ──────────────────────────────────────
 // Code must never continue across a page turn. A block that fits where it is stays
@@ -155,7 +158,7 @@
   stroke: (y: 0.5pt + c.paper-dk2), inset: (y: 6pt),
   grid(columns: (auto, 1fr), column-gutter: 10pt, align: (left + horizon, left + horizon),
     box(fill: c.amber-400, inset: (x: 4pt, y: 2pt),
-      text(font: font-mono, size: ts.xs + 0.6pt, weight: 700, fill: c.ink, tracking: 0.15em, "DRAFT")),
+      text(font: font-mono, top-edge: 0.698em, size: ts.xs + 0.6pt, weight: 700, fill: c.ink, tracking: 0.15em, "DRAFT")),
     text(size: ts.sm + 1pt, fill: c.steel-600, body)))
 
 // Still to write (end of an incipient chapter). Remove as the chapter fills in.
@@ -175,7 +178,7 @@
 )[
   #set text(fill: pv(c.paper, c.ink), size: 0.95em)
   #show raw.where(block: false): it => box(fill: pv(c.steel-800, none), inset: (x: 2.5pt), outset: (y: 2.5pt),
-    text(font: font-mono, size: 7.8pt * 1.08, fill: pv(c.amber-200, c.ink), it.text))
+    text(font: font-mono, top-edge: 0.698em, size: 7.8pt * 1.08, fill: pv(c.amber-200, c.ink), it.text))
   #kicker("Key takeaways", fill: pv(c.amber-400, c.amber-txt))
   #v(2pt)
   #set list(marker: text(fill: c.amber-400)[■], body-indent: 7pt)
@@ -190,10 +193,10 @@
   #block(width: 100%, fill: pv(c.paper-dk, none), stroke: pv(none, (bottom: 0.5pt + c.paper-dk2)),
     inset: (x: 8pt, y: 3pt), below: 0pt,
     kicker(title, fill: c.steel-600, size: ts.xs + 0.4pt))
-  #show raw.where(block: true): r => block(width: 100%, text(font: font-mono, size: size, fill: c.steel-800, r.text))
+  #show raw.where(block: true): r => block(width: 100%, text(font: font-mono, top-edge: 0.698em, size: size, fill: c.steel-800, r.text))
   #set par(justify: false, leading: 0.5em)
   #block(inset: (x: 8pt, y: 7pt), above: 0pt,
-    text(font: font-mono, size: size, fill: c.steel-800, body))
+    text(font: font-mono, top-edge: 0.698em, size: size, fill: c.steel-800, body))
 ]
 
 // Epigraph: a short quotation under a chapter's opening, with its source.
@@ -236,7 +239,7 @@
   if n.kind == "skip" {
     (w: 0pt, up: 0pt, down: 0pt, draw: (x, y) => ())
   } else if n.kind == "box" {
-    let label = if n.round { text(font: font-mono, size: 8pt, weight: 700, fill: c.ink, n.label) }
+    let label = if n.round { text(font: font-mono, top-edge: 0.698em, size: 8pt, weight: 700, fill: c.ink, n.label) }
                 else { text(font: "Hanken Grotesk", size: 8.4pt, style: "italic", fill: c.ink, n.label) }
     let w = measure(label).width + if n.round { 14pt } else { 12pt }
     let h = _rr-h
@@ -405,7 +408,7 @@
 // Short cross-reference marker from a chapter to a walkthrough: → S.1
 #let _srcref(target) = link(target, context {
   let h = query(target).first()
-  box(text(font: font-mono, size: 0.8em, weight: 600, fill: c.amber-txt,
+  box(text(font: font-mono, top-edge: 0.698em, size: 0.8em, weight: 600, fill: c.amber-txt,
     "→ " + numbering(h.numbering, ..counter(heading).at(h.location()))))
 })
 #let srcref(target) = if review-mode { context if query(target).len() == 0 { review-placeholder(target) } else { _srcref(target) } } else { _srcref(target) }
@@ -418,7 +421,7 @@
 
 // Callout badge used in source listings and their notes
 #let _badge(n) = box(fill: c.amber-400, inset: (x: 2.6pt, y: 0pt), outset: (y: 1.2pt), radius: 1.5pt,
-  text(font: font-mono, size: 6.2pt, weight: 700, fill: c.ink, str(n)))
+  text(font: font-mono, top-edge: 0.698em, size: 6.2pt, weight: 700, fill: c.ink, str(n)))
 
 // A pinned, line-numbered yabiir excerpt.
 //   path:  file path under `root`, e.g. "keydir.rs"
@@ -457,15 +460,15 @@
       stroke: pv((left: 3pt + c.amber-400), (left: 3pt + c.amber-400, bottom: 0.5pt + c.paper-dk2)),
       inset: (left: 11pt, right: 9pt, y: 5pt),
       grid(columns: (1fr, auto), align: (left, right),
-        link(url, text(font: font-mono, size: 6.6pt, fill: pv(c.amber-300, c.amber-txt), path)),
-        text(font: font-mono, size: 6.6pt, fill: c.steel-400,
+        link(url, text(font: font-mono, top-edge: 0.698em, size: 6.6pt, fill: pv(c.amber-300, c.amber-txt), path)),
+        text(font: font-mono, top-edge: 0.698em, size: 6.6pt, fill: c.steel-400,
           tag + " · L" + str(first) + "–" + str(last))))
     #{
       // own dark block (instead of the global raw style) so the file bar sits flush on top
       show raw.where(block: true): it => block(width: 100%, above: 0pt, breakable: true,
         fill: pv(c.ink, none), stroke: (left: 3pt + c.amber-400), inset: (left: 11pt, right: 9pt, top: 7pt, bottom: 9pt))[
         #set par(justify: false, leading: 0.55em)
-        #set text(font: font-mono, size: size, fill: pv(c.paper, c.ink))
+        #set text(font: font-mono, top-edge: 0.698em, size: size, fill: pv(c.paper, c.ink))
         #it.lines.join(linebreak())
       ]
       show raw.line: it => {
@@ -499,7 +502,7 @@
   stroke: (left: 1.5pt + c.paper-dk2), inset: (left: 9pt, y: 1pt))[
   #text(weight: 700, name)
   #h(6pt)
-  #box(link(url, text(font: font-mono, size: ts.xs + 1pt, fill: c.amber-txt,
+  #box(link(url, text(font: font-mono, top-edge: 0.698em, size: ts.xs + 1pt, fill: c.amber-txt,
     url.trim("https://", at: start).trim("/", at: end))))
   #v(-4pt)
   #set par(justify: false)
@@ -576,17 +579,17 @@
         let num = if it.numbering != none { chapter-num(m, chap-of(counter(heading).at(loc))) } else { none }
         block(above: if m == "source" { 8pt } else { 14pt }, below: 7pt, link(loc, grid(
           columns: (2.6em, 1fr, auto), align: (left + bottom, left + bottom, right + bottom),
-          text(font: font-mono, size: ts.sm, weight: 600, fill: c.amber-txt)[#if num != none { num }],
+          text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600, fill: c.amber-txt)[#if num != none { num }],
           [#display(it.body, size: ts.base + 2pt, weight: 700) #box(width: 1fr, repeat(text(fill: c.steel-300, size: ts.sm)[.#h(2pt)]))],
-          text(font: font-mono, size: ts.sm, weight: 600)[#pg],
+          text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600)[#pg],
         )))
       } else {
         let nums = counter(heading).at(loc).slice(1)
         block(above: 5.5pt, below: 5.5pt, link(loc, grid(
           columns: (2.2em, 2.6em, 1fr, auto), align: (left, left, left, right),
-          [], text(font: font-mono, size: ts.xs + 1pt, fill: c.steel-500, if in-appendix.at(loc) { numbering("A.1", ..nums) } else { numbering("1.1", shift-chapter(nums.first()), ..nums.slice(1)) }),
+          [], text(font: font-mono, top-edge: 0.698em, size: ts.xs + 1pt, fill: c.steel-500, if in-appendix.at(loc) { numbering("A.1", ..nums) } else { numbering("1.1", shift-chapter(nums.first()), ..nums.slice(1)) }),
           text(size: ts.sm + 0.5pt, fill: c.steel-700, it.body),
-          text(font: font-mono, size: ts.xs + 1pt, fill: c.steel-500)[#pg],
+          text(font: font-mono, top-edge: 0.698em, size: ts.xs + 1pt, fill: c.steel-500)[#pg],
         )))
       }
     }
@@ -642,7 +645,7 @@
         let m = mode-at(chap.location())
         (if m == "appendix" { "Appendix " } else if m == "source" { "Walkthrough " } else { "" }) + chapter-num(m, chap-of(counter(heading).at(chap.location()))) + " // "
       } else { "" }
-      set text(font: font-mono, size: ts.xs + 0.6pt, fill: c.steel-500, tracking: 0.12em)
+      set text(font: font-mono, top-edge: 0.698em, size: ts.xs + 0.6pt, fill: c.steel-500, tracking: 0.12em)
       grid(columns: (1fr, auto),
         upper(num + chap.body), upper(title))
       v(-6pt)
@@ -651,9 +654,9 @@
     footer: context {
       let pg = counter(page).display("1")
       let is-odd = calc.odd(here().page())
-      let num = if for-print { text(font: font-mono, size: ts.sm, weight: 600, fill: c.ink, pg) }
+      let num = if for-print { text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600, fill: c.ink, pg) }
         else { box(fill: c.ink, inset: (x: 5pt, y: 2.5pt),
-          text(font: font-mono, size: ts.sm, weight: 600, fill: c.amber-400, pg)) }
+          text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600, fill: c.amber-400, pg)) }
       if is-odd { align(right, num) } else { align(left, num) }
     },
   )
@@ -663,7 +666,7 @@
   set par(justify: true, leading: 0.72em, spacing: 1.05em, first-line-indent: 0pt)
   set list(marker: (text(fill: c.amber-600)[■], text(fill: c.steel-500)[–]), indent: 4pt, body-indent: 6pt)
   set enum(indent: 4pt, body-indent: 6pt,
-    numbering: n => text(font: font-mono, weight: 600, fill: c.amber-txt, size: 0.9em, str(n) + "."))
+    numbering: n => text(font: font-mono, top-edge: 0.698em, weight: 600, fill: c.amber-txt, size: 0.9em, str(n) + "."))
   set terms(separator: [ — ], hanging-indent: 1.2em)
   show strong: set text(weight: 700)
   // Space Grotesk ships no italic, so Typst would set _emphasis_ upright and it would vanish.
@@ -732,7 +735,7 @@
 
   show heading.where(level: 3): it => block(above: 2.4em, below: 1.08em, sticky: true)[
     #if it.numbering != none {
-      text(font: font-mono, size: ts.sm + 1pt, weight: 600, fill: c.amber-txt,
+      text(font: font-mono, top-edge: 0.698em, size: ts.sm + 1pt, weight: 600, fill: c.amber-txt,
         counter(heading).display(it.numbering))
       h(8pt)
     }
@@ -752,7 +755,7 @@
 
   // Code ----------------------------------------------------------------
   set raw(theme: pv("isss-dark.tmTheme", "isss-print.tmTheme"))
-  show raw: set text(font: font-mono)
+  show raw: set text(font: font-mono, top-edge: 0.698em)
   show raw.where(block: true): set text(size: 7.8pt)
   show raw.where(block: false): set text(size: 1.05em)   // Typst already scales raw to 0.8em; net ≈ 0.84em of surrounding text (body, footnotes, tables)
   show raw.where(block: true): it => spread(brk => block(
@@ -762,7 +765,7 @@
   )[
     #if it.lang != none {
       place(top + right, dx: 4pt, dy: -5pt,
-        text(font: font-mono, size: 6pt, fill: c.steel-500, tracking: 0.15em, upper(it.lang)))
+        text(font: font-mono, top-edge: 0.698em, size: 6pt, fill: c.steel-500, tracking: 0.15em, upper(it.lang)))
     }
     #_code-mark("code-start")
     #set par(justify: false, leading: 0.55em)
@@ -826,7 +829,7 @@
 // Inside a diagram, inline code is set in the mono font without the shaded box it gets in
 // running text: the boxes collide with lines and with each other at diagram sizes.
 #let canvas(..args) = {
-  show raw.where(block: false): it => text(font: font-mono, size: 0.92em, it.text)
+  show raw.where(block: false): it => text(font: font-mono, top-edge: 0.698em, size: 0.92em, it.text)
   cetz.canvas(..args)
 }
 #let draw = cetz.draw
@@ -839,7 +842,7 @@
   for (lbl, w, f) in cells {
     rect((x, y), (x + w, y + height), fill: f, stroke: 0.6pt + c.ink)
     content((x + w / 2, y + height / 2),
-      text(font: font-mono, size: label-size, fill: if f == c.ink or f == c.steel-700 { c.paper } else { c.ink }, lbl))
+      text(font: font-mono, top-edge: 0.698em, size: label-size, fill: if f == c.ink or f == c.steel-700 { c.paper } else { c.ink }, lbl))
     x += w
   }
 }

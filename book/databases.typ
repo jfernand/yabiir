@@ -35,10 +35,10 @@
 #include "chapters/12-foreign-keys.typ"
 #include "chapters/13-division.typ"
 #include "chapters/14-semi-joins.typ"
+#include "chapters/15-calculus.typ"
 
 #appendices[
 #include "chapters/A-bags-and-nulls.typ"
-#include "chapters/B-algebra-and-calculus.typ"
 ]
 
 #group-start[Bibliography]

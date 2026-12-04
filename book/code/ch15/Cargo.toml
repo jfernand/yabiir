@@ -11,5 +11,10 @@ publish = false
 name = "oldest"
 path = "src/main.rs"
 
+[[bin]]
+name = "forall"
+path = "src/bin/forall.rs"
+
 [dependencies]
 yabiir = { path = "../../../crates/yabiir" }
+yabiir-sql = { path = "../../../crates/yabiir-sql" }

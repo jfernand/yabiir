@@ -47,7 +47,7 @@ Read it from the inside:
 - Projecting those onto `maker` gives every maker missing at least one year.
 - Those come off the list of all makers.
 
-"For all" becomes "not missing any", which is why the definition needs −.#footnote[@app-calculus goes
+"For all" becomes "not missing any", which is why the definition needs −.#footnote[@ch-calculus goes
 the other way: Codd's reduction of the calculus to the algebra turns each ∀ into a division.]
 
 yabiir-sql can't run that expression as written, because a `FROM` reads tables, not queries. So it

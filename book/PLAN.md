@@ -234,6 +234,11 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
 - **Why here:** SQL's `SELECT … FROM … WHERE` reads like the calculus and runs like the algebra. Once
   the reader has built every operator, this chapter shows the translation from one to the other —
   which is what a query planner does.
+- **Status:** Appendix B, *Algebra and Calculus*, promoted to Chapter 15 (2026-12-04), code moved to
+  `book/code/ch15/`. Extended with yabiir-sql's queries as tuple calculus (`FROM` variables,
+  `EXISTS` as ∃, safety by range), what it can't write (`OR`, `NOT` on a comparison, `<`), and the
+  division formula run three ways: double `NOT EXISTS` per row (275 records), planned (30), `DIVIDE BY`
+  (13).
 
 ---
 

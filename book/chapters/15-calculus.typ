@@ -1,13 +1,17 @@
 #import "../template/isss.typ": *
 
-= Algebra and Calculus <app-calculus>
+= Algebra and Calculus <ch-calculus>
 
 #status[Draft. The definitions, one worked example in both languages, safety, Codd's theorem and his
-reduction are in place, and the example is run for real against yabiir.]
+reduction, and yabiir-sql's queries as calculus formulas, with one run three ways.]
 
 Codd gave the relational model two query languages: an _algebra_, which says how to compute an
 answer, and a _calculus_, which says what the answer is @codd1971 @codd1972. Both describe the same
 answers, and Codd proved that each can say everything the other can.
+
+Every chapter so far has built an operator of the algebra, and a planner that picks one way to run
+it. This one steps back to the other language. The algebra is a recipe, and SQL reads like the
+calculus. Getting from one to the other is what the planners of this book have been doing.
 
 == Algebra
 
@@ -62,8 +66,8 @@ two copies need different names, $s$ and $u$ (the rename operator ρ):
 $ "store" - pi_(s."key", s."value") (sigma_(s."value" > u."value") (rho_s ("store") times rho_u ("store"))) $
 
 Both return the Apple II, 1977.#footnote[The program runs the formula, this expression and the
-reduction below over a real store: #repo("book/code/appB/src/main.rs"). Its output is in
-#repo("book/code/appB/oldest.txt").] The calculus says what the oldest computer _is_; the algebra builds
+reduction below over a real store: #repo("book/code/ch15/src/main.rs"). Every run in this chapter is
+from #repo("book/code/ch15/run.sh"), and its output is in #repo("book/code/ch15/calculus.txt").] The calculus says what the oldest computer _is_; the algebra builds
 the set of computers that aren't the oldest and throws them away. Codd included division ÷ in the
 algebra for this kind of query, so that "for all" has an operator of its own @codd1972.
 
@@ -155,16 +159,86 @@ first position with all five rows in the second, so division leaves it alone. Th
 theorem, and it's a slow way to run a query: it builds all 25 pairs to answer a question about five
 rows. Making that cheaper is what a query optimizer is for.
 
-== Where SQL sits
+== SQL as a calculus
 
-SQL borrows from both. Its `SELECT … FROM … WHERE` names rows and states a condition on them, the way
-the calculus does, and `EXISTS` is the calculus's ∃. Its `UNION` and `EXCEPT` are the algebra's ∪ and
-−. A database system that runs SQL turns the query into an algebra expression — a tree of operators —
-and then rewrites that tree into a cheaper one that returns the same answer.
+SQL borrows from both. Its `UNION` and `EXCEPT` are the algebra's ∪ and −, and @ch-division added
+yabiir-sql's own ÷. Its `SELECT … FROM … WHERE` is the calculus. Each name in `FROM` is a tuple
+variable, the `WHERE` is the formula, and the `SELECT` list is the target. Here are yabiir-sql's
+queries, written as tuple calculus:
 
-The planner of @ch-sql is a small case of that step: it goes from what a query says to a tree of
-operators, and from the operators to calls on yabiir's API, by fixed rules and without comparing
-costs.
+#table(
+  columns: (auto, 1fr),
+  [yabiir-sql], [Tuple calculus],
+  [`SELECT key FROM computers WHERE year = 1982`], [${ t."key" : t in "computers" and t."year" = 1982 }$],
+  [`FROM computers a, consoles b WHERE a.maker = b.maker`], [${ (a, b) : a in "computers" and b in "consoles" and a."maker" = b."maker" }$],
+  [`… AND …`], [$and$],
+  [`EXISTS (SELECT * FROM t u WHERE …)`], [$exists u (u in t and …)$],
+  [`NOT EXISTS (…)`], [$not exists u (…)$],
+)
+
+SQL never lets a variable range over "everything". Every variable is tied to a table in its `FROM`, so
+every formula a query can write is safe. Codd's own calculus language, ALPHA, did the same: each tuple
+variable was declared to range over one relation @codd1971.
+
+What yabiir-sql can't write shows up here too. It has no `OR` and no `NOT` on a comparison, and its
+comparisons are `=` and `BETWEEN`. The oldest computer needs $t."value" <= u."value"$, and yabiir-sql
+can't say it. Codd's theorem assumes both languages have the same comparisons, and yabiir-sql has
+fewer than the calculus. The variables, ∃, ¬∃ and ∧ are all there; the comparisons are what's
+missing.
+
+== For all, three ways
+
+SQL has ∃ and no ∀. The division of @ch-division, the makers with a computer from every wanted year, is
+a ∀ in the calculus:
+
+$ { c."maker" : c in "computers" and forall w (w in "wanted" -> exists d (d in "computers" and d."maker" = c."maker" and d."year" = w."year")) } $
+
+Logic gives the way around it: $forall w (P -> Q)$ is $not exists w (P and not Q)$. "Every wanted year
+has a computer" is "no wanted year lacks one":
+
+$ { c."maker" : c in "computers" and not exists w (w in "wanted" and not exists d (d in "computers" and d."maker" = c."maker" and d."year" = w."year")) } $
+
+That's @ch-division's double `NOT EXISTS`, word for word. Codd's reduction takes the other road from
+the same formula. Step 5 turns the ∀ into a division, and the result is `DIVIDE BY`. So one formula
+has three plans in this book, over the same eleven computers:#footnote[The program is
+#repo("book/code/ch15/src/bin/forall.rs").]
+
+#output(title: "$ forall DIR")[```
+wanted = 1977, 1985
+                           read  answer
+NOT EXISTS, once per row    275  commodore
+NOT EXISTS, planned          30  commodore
+DIVIDE BY                    13  commodore
+
+wanted empty
+NOT EXISTS, once per row     11  apple, atari, commodore, sinclair
+NOT EXISTS, planned          11  apple, atari, commodore, sinclair
+DIVIDE BY                    11  apple, atari, commodore, sinclair
+```]
+
+- *Once per row* is the formula read literally, as @ch-division runs it: for each `c`, every `w`, and
+  for each `w` every `d`.
+- *Planned* is @ch-semi-join's planner. It finds that the inner ∃ uses `c` and `w` only in equalities,
+  so it builds that set once. It also finds that the middle one depends only on `c.maker`, so it runs
+  once per maker.
+- *`DIVIDE BY`* is the reduction's plan: the ∀ is one operator, and each table is read once.
+
+All three agree, and with `wanted` empty they agree that every maker qualifies. A ∀ over an empty
+range is true. That's why Codd's reduction ranges a universally quantified variable over its whole
+universe and not only its relation, as step 3 above says. It's also why division by an empty relation
+returns everything.
+
+The 275 and the 13 are the gap Codd described. A user who writes the formula has said what they want.
+The plan a system chooses for it decides what it costs. The calculus left the system free to choose,
+and that freedom is what Selinger's optimizer, and every planner in this book, used.
+
+== Where the planners sit
+
+A database system that runs SQL turns the query into an algebra expression, a tree of operators. Then
+it rewrites that tree into a cheaper one that returns the same answer. The planners of this book are
+small cases of that step. @ch-sql's planner goes from what a query says to `get` and `scan`.
+@ch-join's chooses a lookup or a merge for σ over ×. @ch-semi-join's turns an ∃ into a semi-join and a
+¬∃ into an anti-join. Each one works by fixed rules, without comparing costs.
 
 That's the difference: the calculus states the answer, and the algebra computes it.
 
@@ -180,12 +254,21 @@ That's the difference: the calculus states the answer, and the algebra computes 
    division.],
   [Codd preferred the calculus: it states what the user wants, leaves storage to the system, and is
    the starting point for optimizing the retrieval.],
+  [SQL's `SELECT … FROM … WHERE` is a calculus formula, with `EXISTS` for ∃. Every variable ranges
+   over a table, so every query is safe.],
+  [SQL has no ∀ and writes it as ¬∃¬. The same formula ran here as 275, 30 and 13 records read,
+   depending only on the plan.],
+)
+
+#todo(
+  [`OR`, `NOT` on a comparison, and `<`, so that yabiir-sql can write every formula of this chapter,
+   the oldest computer included.],
 )
 
 // chapter-status:begin
 // stage: research-done
-// revision: 2
-// body: a169c726b7c9
+// revision: 3
+// body: 1cdfc71e92ef
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r1 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

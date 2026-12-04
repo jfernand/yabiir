@@ -109,7 +109,7 @@ the last. A row is those two slices; the API has nothing else to hand `f`.
 In terms of the relational algebra,#footnote[Codd defined two languages over relations: an
 _algebra_ of operators, where π and σ come from, and a _calculus_ that says the same things
 declaratively — "the tuples $t$ such that …". In 1972 he proved them equally expressive
-@codd1972. @app-calculus explains the difference.] `SELECT *` is two operations
+@codd1972. @ch-calculus explains the difference.] `SELECT *` is two operations
 on the table, which Codd's model calls a _relation_: its rows are _tuples_ and its fields are
 _attributes_ @codd1970.
 
@@ -296,8 +296,8 @@ order. @ch-keydir adds the first condition that drops rows, and the index that a
 
 // chapter-status:begin
 // stage: research-done
-// revision: 3
-// body: bca2f1a01192
+// revision: 4
+// body: 38261bc6a749
 // activity: 2026-11-22 | r3 | stage | yabiir | note | migrated from Incipient; text complete, not reviewed by the author
 // activity: 2026-11-23 | r3 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

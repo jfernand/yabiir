@@ -181,7 +181,7 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   natural join (equality on the attributes the two relations share).
 - **The step:** a second relation keyed by the same thing, or by a value of the first — `makers`
   keyed by maker name, joined on the `maker` attribute of `computers`. That's a foreign key, named
-  but not enforced yet (step D5).
+  but not enforced until step D5 (Chapter 12).
 - **yabiir needs:** nothing new: an index nested-loop join is a `fold` over one side and a `get` on the
   other; a merge join is two ordered scans. The book measures both against step 6's product.
 - **Status:** Chapter 11, *Joins*, drafted (2026-12-03). `catalog` plans an equality between two
@@ -197,6 +197,12 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   inserting an unknown maker, or deleting a maker that's still referenced, fails.
 - **Decision:** without `NULL`, a foreign key can't be "unknown", so every tuple must reference
   something real. That's the Codd-without-nulls position, and it's the consistent one for this book.
+- **Status:** Chapter 12, *Foreign Keys*, drafted (2026-12-03). `CREATE TABLE … (a TEXT REFERENCES t)`
+  is stored in the catalog's row. Inserts and updates hold the row they name, deletes and key changes
+  scan the catalog and every referencing table; all checks go in the statement's batch. The insert
+  *touches* the referenced row (rewrites it under a version check), because an `Exists` check loses a
+  race to a delete: measured in `book/code/ch12/` (416 of 1,000 rounds dangling with `Exists`, 0 with
+  the touch, 37 bytes more per insert). No cascade, no self-reference, no index on the foreign key.
 
 ### 8. ÷ — Division
 

@@ -1,0 +1,122 @@
+$ sql DIR "CREATE TABLE makers (since INTEGER)"
+created table makers (id 1)
+
+$ sql DIR "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)"
+created table computers (id 2)
+
+$ sql DIR "SELECT * FROM tables"
+plan:
+  From tables (table 0)
+    FullScan (fold: every row of every table)
+ key       | id | attributes
+-----------+----+--------------------------------------------
+ tables    | 0  | id integer, attributes text
+ computers | 2  | maker text references makers, year integer
+ makers    | 1  | since integer
+(3 rows)
+rows visited: 4
+
+$ sql DIR "CREATE TABLE games (maker INTEGER REFERENCES makers)"
+error: maker references makers, whose key is text, so it has to be text
+
+$ sql DIR "CREATE TABLE games (maker TEXT REFERENCES publishers)"
+error: no table named publishers
+
+$ sql DIR "INSERT INTO makers VALUES ('apple', 1976)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO makers VALUES ('atari', 1972)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO makers VALUES ('commodore', 1954)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('atari-800', 'atari', 1979)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('c64', 'commodore', 1982)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)"
+error: computers.maker references makers, which has no key 'sinclair'
+
+$ sql DIR "UPDATE computers SET maker = 'sinclair' WHERE key = 'c64'"
+error: computers.maker references makers, which has no key 'sinclair'
+
+$ sql DIR "DELETE FROM makers WHERE key = 'commodore'"
+error: 'commodore' in makers is still referenced by computers.maker
+
+$ sql DIR "UPDATE makers SET key = 'cbm' WHERE key = 'commodore'"
+error: 'commodore' in makers is still referenced by computers.maker
+
+$ sql DIR "UPDATE makers SET since = 1955 WHERE key = 'commodore'"
+updated 1 row
+
+$ sql DIR "CREATE TABLE wanted (maker TEXT, year INTEGER)"
+created table wanted (id 3)
+
+$ sql DIR "INSERT INTO wanted VALUES ('pet', 'commodore', 1977)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO wanted VALUES ('bbc-micro', 'acorn', 1981)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers SELECT * FROM wanted"
+plan:
+  From wanted (table 3)
+    FullScan (fold: every row of every table)
+error: computers.maker references makers, which has no key 'acorn'
+
+$ sql DIR "SELECT key FROM computers"
+plan:
+  From computers (table 2)
+    Project key
+      FullScan (fold: every row of every table)
+ key
+-----------
+ apple-ii
+ atari-800
+ c64
+(3 rows)
+rows visited: 13
+
+$ sql DIR "INSERT INTO makers VALUES ('sinclair', 1961)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)"
+inserted 1 row
+
+$ sql DIR "SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key" --sorted
+plan:
+  Project computers.key, makers.since
+    Join computers.maker = makers.key (lookup)
+      From computers (table 2)
+        FullScan (scan: the table's keys)
+      From makers (table 1)
+        Get computers.maker (get: one lookup per row)
+ computers.key | makers.since
+---------------+--------------
+ apple-ii      | 1976
+ atari-800     | 1972
+ c64           | 1955
+ zx-spectrum   | 1961
+(4 rows)
+rows visited: 8
+
+$ sql DIR "DELETE FROM computers WHERE key = 'atari-800'"
+deleted 1 row
+
+$ sql DIR "DELETE FROM makers WHERE key = 'atari'"
+deleted 1 row
+
+$ reference-race DIR
+hold     rounds  insert   delete   both  dangling
+exists     1000       18      566    416       416
+touch      1000      395      605      0         0
+
+hold     inserts  bytes/insert
+exists     1000           62.0
+touch      1000           99.0

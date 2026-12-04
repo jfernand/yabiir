@@ -1,0 +1,186 @@
+#import "../template/isss.typ": *
+
+= Foreign Keys <ch-foreign-keys>
+
+#status[Draft. Foreign keys are in `yabiir-sql`'s `catalog` module, and every output is a real run of
+this chapter's programs.]
+
+@ch-join lost a computer. `zx-spectrum` names `sinclair`, `makers` has no `sinclair`, and the join
+along the foreign key left it out. Nothing was wrong with the join. The store let in a row that names
+nothing, and an equi-join has no pair to put it in.
+
+Codd called the rule that keeps such rows out _referential integrity_: every value of a foreign key is
+a key of the table it references @codd1979. In SQL, a foreign key can also be `NULL`, which names
+nothing and isn't checked. yabiir-sql has no `NULL` (@app-bags says why), so here the rule has no
+exception: every row names a row that's there.
+
+== Declaring one
+
+The foreign key goes on the attribute, with the table it references:#footnote[The program is
+#repo("book/code/ch12/src/main.rs"), the `sql` of @ch-join. Every run in this chapter is from
+#repo("book/code/ch12/run.sh"), and its output is in #repo("book/code/ch12/references.txt"). The code
+is in #repo("crates/yabiir-sql/src/catalog.rs").]
+
+#output(title: "$ sql DIR \"SELECT * FROM tables\"", size: 6.8pt)[```
+ key       | id | attributes
+-----------+----+--------------------------------------------
+ tables    | 0  | id integer, attributes text
+ computers | 2  | maker text references makers, year integer
+ makers    | 1  | since integer
+(3 rows)
+```]
+
+`CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)` stores what it says, in the
+catalog's row. Every statement that writes `computers` reads that row first, as in @ch-tables, so it
+learns the constraint for free.
+
+There are two things `CREATE TABLE` checks. A key is text, so a foreign key has to be text too, and the
+table it references has to exist:
+
+#output(title: "$ sql DIR \"CREATE TABLE games (maker INTEGER REFERENCES makers)\"")[```
+error: maker references makers, whose key is text, so it has to be text
+```]
+
+#output(title: "$ sql DIR \"CREATE TABLE games (maker TEXT REFERENCES publishers)\"")[```
+error: no table named publishers
+```]
+
+The second rule also rules out a table that references itself, since it doesn't exist yet when its
+`CREATE TABLE` runs.
+
+== What it refuses
+
+With `apple`, `atari` and `commodore` in `makers`, and a computer for each, the constraint has two
+sides. The row that names a maker has to name one that exists:
+
+#output(title: "$ sql DIR \"INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)\"")[```
+error: computers.maker references makers, which has no key 'sinclair'
+```]
+
+#output(title: "$ sql DIR \"UPDATE computers SET maker = 'sinclair' WHERE key = 'c64'\"")[```
+error: computers.maker references makers, which has no key 'sinclair'
+```]
+
+And the maker a row names can't go away:
+
+#output(title: "$ sql DIR \"DELETE FROM makers WHERE key = 'commodore'\"")[```
+error: 'commodore' in makers is still referenced by computers.maker
+```]
+
+#output(title: "$ sql DIR \"UPDATE makers SET key = 'cbm' WHERE key = 'commodore'\"")[```
+error: 'commodore' in makers is still referenced by computers.maker
+```]
+
+Changing a key is a delete and an insert (@ch-update), so it's refused for the same reason. Changing
+anything else about `commodore`, like `UPDATE makers SET since = 1955`, goes through. SQL can do
+something else with a referenced row that goes away: `ON DELETE CASCADE` deletes the rows that name it,
+and `ON UPDATE CASCADE` changes them to the new key. yabiir-sql only refuses.
+
+An `INSERT … SELECT` checks every row of its answer, and @ch-insert-select's rule still holds: all of
+the rows or none. `wanted` holds a `pet` by `commodore` and a `bbc-micro` by `acorn`:
+
+#output(title: "$ sql DIR \"INSERT INTO computers SELECT * FROM wanted\"", size: 6.8pt)[```
+plan:
+  From wanted (table 3)
+    FullScan (fold: every row of every table)
+error: computers.maker references makers, which has no key 'acorn'
+```]
+
+`pet` doesn't go in either. Once `sinclair` is in `makers`, `zx-spectrum` goes in, and the join of
+@ch-join has all four computers:
+
+#output(title: "$ sql DIR \"SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key\" --sorted", size: 6.8pt)[```
+ computers.key | makers.since
+---------------+--------------
+ apple-ii      | 1976
+ atari-800     | 1972
+ c64           | 1955
+ zx-spectrum   | 1961
+(4 rows)
+```]
+
+== What each side reads
+
+The two sides don't cost the same.
+
+- *A row that names a maker* costs one `get`: the maker, by its key.
+- *A maker that goes* costs two scans. One reads the catalog, to find every table with a foreign key to
+  `makers`. The other reads each of those tables, for a row whose `maker` is the one going. `maker`
+  isn't a key, and yabiir-sql's tables have no secondary indices yet, so that's every row of
+  `computers` for each maker deleted. @ch-secondary's index on `maker` would make it one lookup.
+
+The catalog has to be read during the statement, not once when the program starts. A table created a
+second ago may already have rows that name `commodore`.
+
+== Two writers
+
+An insert of a computer and a delete of its maker each check something the other changes. They're
+separate statements, so they can run at the same time.
+
+The obvious way to write the insert's check is a condition in its batch: `Exists` on the maker's key,
+next to `Absent` on the computer's. The batch goes in only if the maker is there when it
+does, and nothing else can get in between. The delete's check is the scan of `computers`, followed by a
+batch that deletes the maker if its version hasn't changed. Here's the order that breaks it:
+
++ The delete scans `computers`, and no row names `m`.
++ The insert's batch checks that `m` exists. It does, and the computer goes in.
++ The delete's batch checks that `m` hasn't changed. It hasn't, and `m` goes.
+
+Each check was true when it ran. The computer now names a maker that's gone. The insert changed
+`computers`, which the delete had only scanned, and a batch can't check a scan, only versions of the
+keys it names. That's the phantom of @ch-insert-select's warning again.
+
+So the insert writes something the delete does check. It reads the maker's version, then puts the
+maker's row back unchanged, with a check that the version is still the one it read. Writing the same
+value creates a new version. A delete that read the maker before that insert finds a different version
+when its batch goes in, fails, and starts over. Its new scan finds the computer. That _touch_ on the
+referenced row is a lock in disguise. PostgreSQL takes a real one on the referenced row
+(`FOR KEY SHARE`) for the same reason.
+
+To see the difference, we run a thousand rounds with both checks. In each round one thread inserts a
+computer that names a new maker, and another deletes that maker at the same moment. The insert waits a
+little longer in each round, from 0 to 255 µs, so it lands at different points of the delete's
+work:#footnote[The program is #repo("book/code/ch12/src/bin/reference-race.rs"). The counts change from
+run to run; the zeros don't. `Database::with_hold(Hold::Exists)` turns the touch off.]
+
+#output(title: "$ reference-race DIR")[```
+hold     rounds  insert   delete   both  dangling
+exists     1000       18      566    416       416
+touch      1000      395      605      0         0
+
+hold     inserts  bytes/insert
+exists     1000           62.0
+touch      1000           99.0
+```]
+
+`insert` and `delete` count the rounds where only that statement went through, and `both` the rounds
+where neither was refused. With `Exists`, 416 of a thousand rounds ended with both, and left a computer
+naming a maker that was gone: `dangling` is `SELECT maker FROM computers EXCEPT SELECT key FROM
+makers`, counted at the end. With the touch, every round refused one of the two.
+
+The touch isn't free. Each insert writes the maker's row again: 37 bytes more in the log, on top of 62,
+and all of them garbage for the next merge. And two inserts that name the same maker now conflict, and one
+of them retries, even though neither changes the maker. With many writers adding computers by
+`commodore`, `commodore`'s row is the one everyone writes.
+
+That's referential integrity: every foreign key names a key, checked in the same batch that would break
+it.
+
+#takeaways(
+  [A foreign key is an attribute whose values are keys of another table. `REFERENCES` puts the
+   constraint in the catalog.],
+  [An insert or update that names a key that isn't there is refused, and so is a delete, or a change of
+   key, of a row another row names.],
+  [Without `NULL`, there's no exception: every row names a row that exists.],
+  [Checking that the referenced row exists isn't enough with concurrent writers. The insert also
+   rewrites the referenced row, so a delete that checked before it fails.],
+  [Measured: over 1,000 rounds of an insert racing a delete, 416 left a dangling row with an existence
+   check, and none with the touch, at 37 more bytes per insert.],
+)
+
+#todo(
+  [An index on the foreign key, so the check of a delete is a lookup and not a scan.],
+  [`ON DELETE CASCADE`, or say why the book leaves it out.],
+  [A table whose foreign key references itself.],
+  [Measure the touch's conflicts: many writers inserting rows that name the same maker.],
+)

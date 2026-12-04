@@ -32,6 +32,7 @@
 #include "chapters/09-insert-select.typ"
 #include "chapters/10-product.typ"
 #include "chapters/11-join.typ"
+#include "chapters/12-foreign-keys.typ"
 
 #appendices[
 #include "chapters/A-bags-and-nulls.typ"

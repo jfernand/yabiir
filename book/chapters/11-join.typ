@@ -49,7 +49,7 @@ rows visited: 7
 Four computers, and three rows. `zx-spectrum` is missing, because its maker, `sinclair`, isn't in
 `makers`. An equi-join keeps only the pairs where the two sides are equal, and a computer with no
 matching maker isn't in any of them. Nothing in the store stops a computer from naming a maker that
-doesn't exist. Stopping it takes a constraint, which the store doesn't enforce yet.
+doesn't exist. Stopping it takes a constraint, and that's @ch-foreign-keys.
 
 == Lookup join
 

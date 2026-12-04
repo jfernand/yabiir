@@ -273,6 +273,23 @@ pub enum Error {
         expected: String,
         found: String,
     },
+    /// A foreign key in a domain other than text, which every key is in.
+    ReferenceDomain {
+        attribute: String,
+        table: String,
+    },
+    /// A row whose foreign key names no row of the table it references.
+    UnknownReference {
+        attribute: String,
+        table: String,
+        key: String,
+    },
+    /// A delete, or a change of key, of a row another row still names.
+    StillReferenced {
+        table: String,
+        key: String,
+        by: String,
+    },
     /// `INSERT` of a key the store already holds.
     DuplicateKey(String),
     /// A stored value that doesn't decode with this schema.
@@ -328,6 +345,24 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "{table} has the attributes ({expected}), and the query gives ({found})"
+            ),
+            Error::ReferenceDomain { attribute, table } => write!(
+                f,
+                "{attribute} references {table}, whose key is text, so it has to be text"
+            ),
+            Error::UnknownReference {
+                attribute,
+                table,
+                key,
+            } => write!(
+                f,
+                "{attribute} references {table}, which has no key {}",
+                Literal(key.as_bytes())
+            ),
+            Error::StillReferenced { table, key, by } => write!(
+                f,
+                "{} in {table} is still referenced by {by}",
+                Literal(key.as_bytes())
             ),
             Error::NoSuchField(name) => write!(f, "no field named {name}"),
             Error::WrongArity { expected, found } => write!(
@@ -1062,29 +1097,152 @@ pub fn encode_values(values: &[Datum], schema: &Schema) -> Result<(String, Vec<u
 /// check and the put are one batch, so no other writer can get in between.
 pub fn insert_row(insert: &Insert, schema: &Schema, store: &Engine) -> Result<(), Error> {
     the_store(&insert.table)?;
-    insert_in(&insert.values, schema, Extent::whole(store))
+    insert_in(&insert.values, schema, Extent::whole(store), &Unguarded)
 }
 
-/// [`insert_row`], of `values`, into the rows in `extent`.
-pub fn insert_in(values: &[Datum], schema: &Schema, extent: Extent) -> Result<(), Error> {
+/// The constraints between tables, which a write to one table has to
+/// check. For each row a statement changes, [`Guard::row`] either refuses
+/// the change or names the rows of other tables it depends on, and
+/// [`Held::ops`] adds checks on those rows to the statement's batch.
+pub trait Guard {
+    /// `old` is the row before the write, `None` for an insert, and `new`
+    /// the row after it, `None` for a delete.
+    fn row(
+        &self,
+        old: Option<&[Datum]>,
+        new: Option<&[Datum]>,
+        held: &mut Held,
+    ) -> Result<(), Error>;
+
+    /// An empty set of rows to hold, checked as this guard checks them.
+    fn held(&self) -> Held {
+        Held::default()
+    }
+}
+
+/// No constraints: a table nothing references, and that references nothing.
+pub struct Unguarded;
+
+impl Guard for Unguarded {
+    fn row(&self, _: Option<&[Datum]>, _: Option<&[Datum]>, _: &mut Held) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// How a batch checks a row it depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// The row is there and unchanged since it was read, and the batch
+    /// writes it again, unchanged, so a batch that read it earlier fails.
+    Touch,
+    /// The row is there. Nothing stops a delete from removing it as soon as
+    /// the batch is in.
+    Exists,
+}
+
+/// The rows of other tables that a write depends on: each has to exist
+/// when its batch goes in.
+#[derive(Debug)]
+pub struct Held {
+    hold: Hold,
+    /// The stored key, and the attribute, table and key that name it.
+    rows: std::collections::BTreeMap<Vec<u8>, (String, String, String)>,
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Held::new(Hold::Touch)
+    }
+}
+
+impl Held {
+    pub fn new(hold: Hold) -> Self {
+        Held {
+            hold,
+            rows: Default::default(),
+        }
+    }
+
+    /// The row stored at `stored`, which `attribute` names by `key` in
+    /// `table`.
+    pub fn hold(&mut self, stored: Vec<u8>, attribute: &str, table: &str, key: &str) {
+        self.rows
+            .entry(stored)
+            .or_insert_with(|| (attribute.into(), table.into(), key.into()));
+    }
+
+    /// The checks, one per row however many rows name it: a check that sees
+    /// the batch's own write of a row would fail.
+    pub fn ops(&self, store: &Engine) -> Result<Vec<Op>, Error> {
+        let mut ops = Vec::new();
+        for (stored, (attribute, table, key)) in &self.rows {
+            let Some(current) = store.get_versioned(stored)? else {
+                return Err(Error::UnknownReference {
+                    attribute: attribute.clone(),
+                    table: table.clone(),
+                    key: key.clone(),
+                });
+            };
+            match self.hold {
+                Hold::Touch => {
+                    ops.push(Op::Check {
+                        key: stored.clone(),
+                        cond: Cond::Version(current.version),
+                    });
+                    ops.push(Op::Put {
+                        key: stored.clone(),
+                        value: current.value,
+                    });
+                }
+                Hold::Exists => ops.push(Op::Check {
+                    key: stored.clone(),
+                    cond: Cond::Exists,
+                }),
+            }
+        }
+        Ok(ops)
+    }
+}
+
+/// [`insert_row`], of `values`, into the rows in `extent`, with the checks
+/// `guard` adds. A failed check of a held row means another writer changed
+/// it, and the insert starts over.
+pub fn insert_in(
+    values: &[Datum],
+    schema: &Schema,
+    extent: Extent,
+    guard: &dyn Guard,
+) -> Result<(), Error> {
     let (key, value) = encode_values(values, schema)?;
     let stored = extent.key(&key);
-    let batch = vec![
-        Op::Check {
-            key: stored.clone(),
-            cond: Cond::Absent,
-        },
-        Op::Put { key: stored, value },
-    ];
-    match extent
-        .store
-        .write_batch(batch)
-        .wait()
-    {
-        Ok(_) => Ok(()),
-        Err(yabiir::Error::ConditionFailed { .. }) => Err(Error::DuplicateKey(key)),
-        Err(e) => Err(e.into()),
+    for attempt in 0..WRITE_ATTEMPTS {
+        let mut held = guard.held();
+        guard.row(None, Some(values), &mut held)?;
+        let mut batch = vec![
+            Op::Check {
+                key: stored.clone(),
+                cond: Cond::Absent,
+            },
+            Op::Put {
+                key: stored.clone(),
+                value: value.clone(),
+            },
+        ];
+        batch.extend(held.ops(extent.store)?);
+        match extent
+            .store
+            .write_batch(batch)
+            .wait()
+        {
+            Ok(_) => return Ok(()),
+            Err(yabiir::Error::ConditionFailed { index: 0 }) => {
+                return Err(Error::DuplicateKey(key));
+            }
+            Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+            Err(e) => return Err(e.into()),
+        }
     }
+    Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
 }
 
 /// Decide which rows a `DELETE` removes: the plan of the `SELECT *` with the
@@ -1144,11 +1302,16 @@ pub(crate) fn back_off(attempt: usize) {
 /// every row goes or none does, and a row that changed in between stops the
 /// batch, which starts over. A row that starts to match after the scan stays.
 pub fn delete_rows(plan: &Plan, schema: &Schema, store: &Engine) -> Result<Deleted, Error> {
-    delete_in(plan, schema, Extent::whole(store))
+    delete_in(plan, schema, Extent::whole(store), &Unguarded)
 }
 
-/// [`delete_rows`], from the rows in `extent`.
-pub fn delete_in(plan: &Plan, schema: &Schema, extent: Extent) -> Result<Deleted, Error> {
+/// [`delete_rows`], from the rows in `extent`, with the checks `guard` adds.
+pub fn delete_in(
+    plan: &Plan,
+    schema: &Schema,
+    extent: Extent,
+    guard: &dyn Guard,
+) -> Result<Deleted, Error> {
     let store = extent.store;
     let mut visited = 0;
     for attempt in 0..WRITE_ATTEMPTS {
@@ -1159,6 +1322,7 @@ pub fn delete_in(plan: &Plan, schema: &Schema, extent: Extent) -> Result<Deleted
                 .rows
                 .len(),
         );
+        let mut held = guard.held();
         for row in &found.rows {
             let Datum::Text(key) = &row[0] else {
                 unreachable!("the key's domain is text");
@@ -1167,7 +1331,9 @@ pub fn delete_in(plan: &Plan, schema: &Schema, extent: Extent) -> Result<Deleted
             let Some(current) = store.get_versioned(&key)? else {
                 continue;
             };
-            if plan.still_selects(&extent.row(schema, &key, &current.value)?) {
+            let old = extent.row(schema, &key, &current.value)?;
+            if plan.still_selects(&old) {
+                guard.row(Some(&old), None, &mut held)?;
                 batch.push(Op::Check {
                     key: key.clone(),
                     cond: Cond::Version(current.version),
@@ -1179,6 +1345,7 @@ pub fn delete_in(plan: &Plan, schema: &Schema, extent: Extent) -> Result<Deleted
         if rows == 0 {
             return Ok(Deleted { rows, visited });
         }
+        batch.extend(held.ops(store)?);
         match store
             .write_batch(batch)
             .wait()
@@ -1321,11 +1488,16 @@ pub struct Updated {
 /// changed in between, nothing is written and the statement starts over. A
 /// new key is a delete and an insert, and it must not be taken.
 pub fn update_rows(plan: &UpdatePlan, schema: &Schema, store: &Engine) -> Result<Updated, Error> {
-    update_in(plan, schema, Extent::whole(store))
+    update_in(plan, schema, Extent::whole(store), &Unguarded)
 }
 
-/// [`update_rows`], on the rows in `extent`.
-pub fn update_in(plan: &UpdatePlan, schema: &Schema, extent: Extent) -> Result<Updated, Error> {
+/// [`update_rows`], on the rows in `extent`, with the checks `guard` adds.
+pub fn update_in(
+    plan: &UpdatePlan,
+    schema: &Schema,
+    extent: Extent,
+    guard: &dyn Guard,
+) -> Result<Updated, Error> {
     let store = extent.store;
     let mut visited = 0;
     for retries in 0..WRITE_ATTEMPTS {
@@ -1334,6 +1506,7 @@ pub fn update_in(plan: &UpdatePlan, schema: &Schema, extent: Extent) -> Result<U
         let mut batch = Vec::new();
         let mut rows = 0;
         let mut moved_to = None;
+        let mut held = guard.held();
         for row in &found.rows {
             let Datum::Text(key) = &row[0] else {
                 unreachable!("the key's domain is text");
@@ -1350,6 +1523,7 @@ pub fn update_in(plan: &UpdatePlan, schema: &Schema, extent: Extent) -> Result<U
                 continue;
             }
             let new = plan.apply(&old, schema)?;
+            guard.row(Some(&old), Some(&new), &mut held)?;
             let Datum::Text(new_key) = &new[0] else {
                 unreachable!("the key's domain is text");
             };
@@ -1383,6 +1557,7 @@ pub fn update_in(plan: &UpdatePlan, schema: &Schema, extent: Extent) -> Result<U
         if let (Some(key), true) = (&moved_to, rows > 1) {
             return Err(Error::DuplicateKey(key.clone()));
         }
+        batch.extend(held.ops(store)?);
         match store
             .write_batch(batch)
             .wait()

@@ -5,7 +5,7 @@
 //! statement := create | query | insert | insert-select | delete | update
 //! create    := CREATE TABLE name '(' attribute { ',' attribute } ')'
 //! insert-select := INSERT INTO name query
-//! attribute := name TEXT | name INTEGER
+//! attribute := name TEXT [REFERENCES name] | name INTEGER
 //! query     := select [ (UNION | INTERSECT | EXCEPT) select ]
 //! select    := SELECT [DISTINCT] fields FROM source { ',' source } [WHERE comparison]
 //! source    := name [ [AS] name ]
@@ -23,6 +23,10 @@
 //!
 //! A row is stored at `(table id, key)`. The next unused id is stored at
 //! `(-1, 'next_id')`, outside every table.
+//!
+//! An attribute that `REFERENCES` a table is a foreign key: every row's
+//! value has to be a key of that table. A write that would break that is
+//! refused, in the batch that would have broken it.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -31,8 +35,9 @@ use yabiir::{Bitcask, Cond, Engine, KeyOrder, Op};
 
 use crate::parse::{ParseError, Parser, Token, tokenize};
 use crate::table::{
-    self, Condition, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Insert, Plan, Rows,
-    Schema, Select, Sql, Test, Update, UpdatePlan, Updated, WRITE_ATTEMPTS, back_off,
+    self, Condition, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Guard, Held, Hold,
+    Insert, Plan, Rows, Schema, Select, Sql, Test, Update, UpdatePlan, Updated, WRITE_ATTEMPTS,
+    back_off,
 };
 
 /// The catalog's own table.
@@ -55,6 +60,8 @@ pub enum Statement {
 pub struct Create {
     pub table: String,
     pub attributes: Vec<(String, Domain)>,
+    /// Each foreign key, and the table it references.
+    pub references: Vec<(String, String)>,
 }
 
 /// `INSERT INTO table query`: relational assignment, all of the query's
@@ -177,21 +184,39 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
         return Err(p.error("'('"));
     }
     p.advance();
-    let attributes = attributes(p)?;
+    let (attributes, references) = attributes(p)?;
     if *p.peek() != Token::RightParen {
         return Err(p.error("',' or ')'"));
     }
     p.advance();
-    Ok(Create { table, attributes })
+    Ok(Create {
+        table,
+        attributes,
+        references,
+    })
 }
 
-fn attributes(p: &mut Parser) -> Result<Vec<(String, Domain)>, ParseError> {
-    let mut out = vec![attribute(p)?];
-    while *p.peek() == Token::Comma {
+/// The attributes, and the foreign keys among them.
+type Attributes = (Vec<(String, Domain)>, Vec<(String, String)>);
+
+fn attributes(p: &mut Parser) -> Result<Attributes, ParseError> {
+    let mut out = Vec::new();
+    let mut references = Vec::new();
+    loop {
+        let (name, domain) = attribute(p)?;
+        if p.is_word("REFERENCES") {
+            p.advance();
+            references.push((
+                name.clone(),
+                table::name(p, "a table")?.to_ascii_lowercase(),
+            ));
+        }
+        out.push((name, domain));
+        if *p.peek() != Token::Comma {
+            return Ok((out, references));
+        }
         p.advance();
-        out.push(attribute(p)?);
     }
-    Ok(out)
 }
 
 fn attribute(p: &mut Parser) -> Result<(String, Domain), ParseError> {
@@ -330,6 +355,9 @@ pub struct Table {
     pub name: String,
     pub id: i64,
     pub schema: Schema,
+    /// Each foreign key, by its index in the schema, and the table it
+    /// references.
+    pub references: Vec<(usize, String)>,
 }
 
 /// A store that holds tables.
@@ -337,6 +365,8 @@ pub struct Database<'a> {
     store: &'a Engine,
     /// A join method every join must use, instead of the planner's choice.
     join: Option<JoinMethod>,
+    /// How a write checks the rows its foreign keys name.
+    hold: Hold,
 }
 
 /// How a product with an equality between its two tables is computed.
@@ -369,7 +399,53 @@ fn catalog_table() -> Table {
         name: CATALOG.into(),
         id: CATALOG_ID,
         schema: Schema::new(&[("id", Domain::Integer), ("attributes", Domain::Text)]),
+        references: Vec::new(),
     }
+}
+
+/// The catalog's description of a table's attributes, foreign keys
+/// included.
+fn describe_table(table: &Table) -> String {
+    let mut parts = Vec::new();
+    for (i, column) in table
+        .schema
+        .columns
+        .iter()
+        .enumerate()
+        .skip(1)
+    {
+        let mut part = describe(std::slice::from_ref(column));
+        if let Some((_, target)) = table
+            .references
+            .iter()
+            .find(|(j, _)| *j == i)
+        {
+            part.push_str(&format!(" references {target}"));
+        }
+        parts.push(part);
+    }
+    parts.join(", ")
+}
+
+/// A table, from its row in the catalog.
+fn table_from_row(name: String, id: i64, text: &str) -> Result<Table, Error> {
+    let mut p = Parser {
+        tokens: tokenize(text)?,
+        next: 0,
+    };
+    let (attributes, references) = attributes(&mut p)?;
+    end(&p)?;
+    let schema = schema_of(&attributes)?;
+    let references = references
+        .into_iter()
+        .map(|(attribute, target)| Ok((schema.index_of(&attribute)?, target)))
+        .collect::<Result<_, Error>>()?;
+    Ok(Table {
+        name,
+        id,
+        schema,
+        references,
+    })
 }
 
 fn describe(attributes: &[(String, Domain)]) -> String {
@@ -409,7 +485,11 @@ impl<'a> Database<'a> {
     /// The tables in `store`. An empty store gets a catalog with one row,
     /// its own.
     pub fn open(store: &'a Engine) -> Result<Self, Error> {
-        let db = Database { store, join: None };
+        let db = Database {
+            store,
+            join: None,
+            hold: Hold::Touch,
+        };
         let tables = catalog_table();
         let counter = db.counter_key();
         if store
@@ -458,11 +538,7 @@ impl<'a> Database<'a> {
                     .clone(),
             ),
             Datum::Integer(table.id),
-            Datum::Text(describe(
-                &table
-                    .schema
-                    .columns[1..],
-            )),
+            Datum::Text(describe_table(table)),
         ];
         let (key, value) = table::encode_values(&values, &catalog_table().schema)?;
         Ok(Op::Put {
@@ -494,17 +570,56 @@ impl<'a> Database<'a> {
         let [Datum::Integer(id), Datum::Text(text)] = row.as_slice() else {
             unreachable!("decode checks the domains");
         };
-        let mut p = Parser {
-            tokens: tokenize(text)?,
-            next: 0,
-        };
-        let attributes = attributes(&mut p)?;
-        end(&p)?;
-        Ok(Table {
-            id: *id,
-            schema: schema_of(&attributes)?,
-            name,
+        table_from_row(name, *id, text)
+    }
+
+    /// Every table with a foreign key that references `name`, and the
+    /// index of that key: a scan of the catalog.
+    fn referencing(&self, name: &str) -> Result<Vec<(Table, usize)>, Error> {
+        let catalog = catalog_table();
+        let plan = table::plan_where(
+            None,
+            &catalog.schema,
+            self.store
+                .key_order(),
+        )?;
+        let found = table::execute_in(&plan, &catalog.schema, self.extent(&catalog))?;
+        let mut out = Vec::new();
+        for row in found.rows {
+            let [Datum::Text(table), Datum::Integer(id), Datum::Text(text)] = row.as_slice() else {
+                unreachable!("decode checks the domains");
+            };
+            let table = table_from_row(table.clone(), *id, text)?;
+            for (i, target) in table
+                .references
+                .clone()
+            {
+                if target == name {
+                    out.push((table.clone(), i));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The constraints a write to `table` has to check.
+    fn guard<'d>(&'d self, table: &'d Table) -> Result<Constraints<'d, 'a>, Error> {
+        let targets = table
+            .references
+            .iter()
+            .map(|(i, target)| Ok((*i, self.table(target)?)))
+            .collect::<Result<_, Error>>()?;
+        Ok(Constraints {
+            db: self,
+            table,
+            targets,
         })
+    }
+
+    /// The same tables, with foreign keys checked by `hold`.
+    #[doc(hidden)]
+    pub fn with_hold(self, hold: Hold) -> Self {
+        Database { hold, ..self }
     }
 
     /// Record a new table. One batch checks that the name is free and that
@@ -514,6 +629,20 @@ impl<'a> Database<'a> {
         let schema = schema_of(&create.attributes)?;
         if create.table == CATALOG {
             return Err(Error::TableExists(CATALOG.into()));
+        }
+        let mut references = Vec::new();
+        for (attribute, target) in &create.references {
+            let i = schema.index_of(attribute)?;
+            if schema.columns[i].1 != Domain::Text {
+                return Err(Error::ReferenceDomain {
+                    attribute: attribute.clone(),
+                    table: target.clone(),
+                });
+            }
+            // Tables are never dropped, so one that exists now still will
+            // when the batch goes in.
+            self.writable(target)?;
+            references.push((i, target.clone()));
         }
         let counter = self.counter_key();
         for attempt in 0..WRITE_ATTEMPTS {
@@ -538,6 +667,7 @@ impl<'a> Database<'a> {
                     .clone(),
                 id,
                 schema: schema.clone(),
+                references: references.clone(),
             };
             let batch = vec![
                 Op::Check {
@@ -1087,6 +1217,7 @@ impl<'a> Database<'a> {
     pub fn insert_rows(&self, table: &Table, plan: &QueryPlan) -> Result<usize, Error> {
         let found = self.execute(plan)?;
         let extent = self.extent(table);
+        let guard = self.guard(table)?;
         let mut keys: Vec<String> = Vec::new();
         let mut batch = Vec::new();
         for row in &found.rows {
@@ -1112,17 +1243,29 @@ impl<'a> Database<'a> {
         if batch.is_empty() {
             return Ok(0);
         }
-        match self
-            .store
-            .write_batch(batch)
-            .wait()
-        {
-            Ok(_) => Ok(keys.len()),
-            Err(yabiir::Error::ConditionFailed { index }) => {
-                Err(Error::DuplicateKey(keys[index / 2].clone()))
+        let rows = batch.len();
+        for attempt in 0..WRITE_ATTEMPTS {
+            let mut held = guard.held();
+            for row in &found.rows {
+                guard.row(None, Some(row), &mut held)?;
             }
-            Err(e) => Err(e.into()),
+            batch.truncate(rows);
+            batch.extend(held.ops(self.store)?);
+            match self
+                .store
+                .write_batch(batch.clone())
+                .wait()
+            {
+                Ok(_) => return Ok(keys.len()),
+                Err(yabiir::Error::ConditionFailed { index }) if index < rows => {
+                    return Err(Error::DuplicateKey(keys[index / 2].clone()));
+                }
+                // A row a foreign key names changed: read it again.
+                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(e) => return Err(e.into()),
+            }
         }
+        Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
     }
 
     /// Run one statement.
@@ -1132,7 +1275,8 @@ impl<'a> Database<'a> {
             Statement::Query(q) => Outcome::Rows(self.execute(&self.plan(q)?)?),
             Statement::Insert(i) => {
                 let table = self.writable(&i.table)?;
-                table::insert_in(&i.values, &table.schema, self.extent(&table))?;
+                let guard = self.guard(&table)?;
+                table::insert_in(&i.values, &table.schema, self.extent(&table), &guard)?;
                 Outcome::Inserted(1)
             }
             Statement::InsertSelect(i) => {
@@ -1141,13 +1285,136 @@ impl<'a> Database<'a> {
             }
             Statement::Delete(d) => {
                 let (table, plan) = self.plan_delete(d)?;
-                Outcome::Deleted(table::delete_in(&plan, &table.schema, self.extent(&table))?)
+                let guard = self.guard(&table)?;
+                Outcome::Deleted(table::delete_in(
+                    &plan,
+                    &table.schema,
+                    self.extent(&table),
+                    &guard,
+                )?)
             }
             Statement::Update(u) => {
                 let (table, plan) = self.plan_update(u)?;
-                Outcome::Updated(table::update_in(&plan, &table.schema, self.extent(&table))?)
+                let guard = self.guard(&table)?;
+                Outcome::Updated(table::update_in(
+                    &plan,
+                    &table.schema,
+                    self.extent(&table),
+                    &guard,
+                )?)
             }
         })
+    }
+}
+
+/// The foreign keys a write to one table has to keep: those of the table,
+/// which have to name rows that exist, and those of other tables, which
+/// may name the rows the write deletes.
+struct Constraints<'d, 'a> {
+    db: &'d Database<'a>,
+    table: &'d Table,
+    /// Each foreign key of the table, and the table it references.
+    targets: Vec<(usize, Table)>,
+}
+
+impl Guard for Constraints<'_, '_> {
+    fn held(&self) -> Held {
+        Held::new(
+            self.db
+                .hold,
+        )
+    }
+
+    fn row(
+        &self,
+        old: Option<&[Datum]>,
+        new: Option<&[Datum]>,
+        held: &mut Held,
+    ) -> Result<(), Error> {
+        let text = |row: &[Datum], i: usize| match &row[i] {
+            Datum::Text(t) => t.clone(),
+            Datum::Integer(_) => unreachable!("keys and foreign keys are text"),
+        };
+        // Each foreign key the write sets has to name a row. One it leaves
+        // as it was already does.
+        if let Some(new) = new {
+            for (i, target) in &self.targets {
+                if old.is_some_and(|old| old[*i] == new[*i]) {
+                    continue;
+                }
+                let key = text(new, *i);
+                let attribute = &self
+                    .table
+                    .schema
+                    .columns[*i]
+                    .0;
+                held.hold(
+                    self.db
+                        .extent(target)
+                        .key(&key),
+                    &format!(
+                        "{}.{attribute}",
+                        self.table
+                            .name
+                    ),
+                    &target.name,
+                    &key,
+                );
+            }
+        }
+        // A row that goes, or changes its key, must not be named by any
+        // row. The catalog is read here, after the caller read the row's
+        // version, so a table created since is in it.
+        let Some(old) = old else {
+            return Ok(());
+        };
+        let key = text(old, 0);
+        if new.is_some_and(|new| text(new, 0) == key) {
+            return Ok(());
+        }
+        let order = self
+            .db
+            .store
+            .key_order();
+        for (other, i) in self
+            .db
+            .referencing(
+                &self
+                    .table
+                    .name,
+            )?
+        {
+            let attribute = other
+                .schema
+                .columns[i]
+                .0
+                .clone();
+            let condition = Condition {
+                field: attribute.clone(),
+                test: Test::Equals(Datum::Text(key.clone())),
+            };
+            let plan = table::plan_where(Some(&condition), &other.schema, order)?;
+            let found = table::execute_in(
+                &plan,
+                &other.schema,
+                self.db
+                    .extent(&other),
+            )?;
+            if !found
+                .rows
+                .is_empty()
+            {
+                return Err(Error::StillReferenced {
+                    table: self
+                        .table
+                        .name
+                        .clone(),
+                    key,
+                    by: format!("{}.{attribute}", other.name),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2245,5 +2512,167 @@ mod tests {
             found.visited, 2,
             "two computers, and two gets that find nothing"
         );
+    }
+
+    fn makers(db: &Database) {
+        for text in [
+            "CREATE TABLE makers (since INTEGER)",
+            "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)",
+            "INSERT INTO makers VALUES ('commodore', 1954)",
+            "INSERT INTO makers VALUES ('apple', 1976)",
+            "INSERT INTO makers VALUES ('acorn', 1978)",
+            "INSERT INTO computers VALUES ('c64', 'commodore', 1982)",
+        ] {
+            run(db, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn foreign_keys_refuse_rows_that_name_nothing() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            makers(&db);
+            for text in [
+                "CREATE TABLE others (maker TEXT, year INTEGER)",
+                "INSERT INTO others VALUES ('pet', 'commodore', 1977)",
+                "INSERT INTO others VALUES ('zx-spectrum', 'sinclair', 1982)",
+            ] {
+                run(&db, text).unwrap();
+            }
+            assert!(
+                rows(&db, "SELECT * FROM tables")
+                    .contains(&"computers|2|maker text references makers, year integer".into())
+            );
+            let refused = [
+                "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)",
+                "UPDATE computers SET maker = 'sinclair' WHERE key = 'c64'",
+                "DELETE FROM makers WHERE key = 'commodore'",
+                "UPDATE makers SET key = 'cbm' WHERE key = 'commodore'",
+                "INSERT INTO computers SELECT * FROM others",
+            ];
+            for text in refused {
+                let e = run(&db, text).unwrap_err();
+                assert!(
+                    matches!(
+                        e,
+                        Error::UnknownReference { .. } | Error::StillReferenced { .. }
+                    ),
+                    "{text}: {e}"
+                );
+            }
+            assert_eq!(
+                run(&db, "DELETE FROM makers WHERE key = 'commodore'")
+                    .unwrap_err()
+                    .to_string(),
+                "'commodore' in makers is still referenced by computers.maker"
+            );
+            assert_eq!(
+                run(
+                    &db,
+                    "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)"
+                )
+                .unwrap_err()
+                .to_string(),
+                "computers.maker references makers, which has no key 'sinclair'"
+            );
+            // Nothing refused was written.
+            assert_eq!(rows(&db, "SELECT * FROM computers"), ["c64|commodore|1982"]);
+            assert_eq!(rows(&db, "SELECT key FROM makers").len(), 3);
+            // What keeps every reference is allowed.
+            for text in [
+                "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+                "UPDATE computers SET maker = 'acorn' WHERE key = 'c64'",
+                "DELETE FROM makers WHERE key = 'commodore'",
+                "UPDATE makers SET since = since + 1 WHERE key = 'apple'",
+                "UPDATE computers SET year = 1978 WHERE key = 'apple-ii'",
+                "DELETE FROM computers WHERE key = 'apple-ii'",
+                "DELETE FROM makers WHERE key = 'apple'",
+            ] {
+                run(&db, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            }
+            assert_eq!(rows(&db, "SELECT * FROM computers"), ["c64|acorn|1982"]);
+            assert_eq!(rows(&db, "SELECT * FROM makers"), ["acorn|1978"]);
+        }
+    }
+
+    #[test]
+    fn a_foreign_key_is_text_and_names_a_table() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Hashed);
+        let db = Database::open(&store).unwrap();
+        run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+        for (text, check) in [
+            (
+                "CREATE TABLE a (m INTEGER REFERENCES makers)",
+                (|e: &Error| matches!(e, Error::ReferenceDomain { .. })) as fn(&Error) -> bool,
+            ),
+            ("CREATE TABLE a (m TEXT REFERENCES nobody)", |e| {
+                matches!(e, Error::UnknownTable(_))
+            }),
+            ("CREATE TABLE a (m TEXT REFERENCES tables)", |e| {
+                matches!(e, Error::ReadOnlyTable(_))
+            }),
+            ("CREATE TABLE a (m TEXT REFERENCES a)", |e| {
+                matches!(e, Error::UnknownTable(_))
+            }),
+        ] {
+            let e = run(&db, text).unwrap_err();
+            assert!(check(&e), "{text}: {e}");
+        }
+    }
+
+    /// Writers insert rows that name makers while another deletes those
+    /// makers. With the referenced row touched, no row is left naming a
+    /// maker that's gone.
+    #[test]
+    fn concurrent_deletes_leave_no_row_naming_nothing() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+            run(&db, "CREATE TABLE computers (maker TEXT REFERENCES makers)").unwrap();
+            for m in 0..20 {
+                run(&db, &format!("INSERT INTO makers VALUES ('m{m}', {m})")).unwrap();
+            }
+            std::thread::scope(|s| {
+                for t in 0..3 {
+                    let db = &db;
+                    s.spawn(move || {
+                        for n in 0..40 {
+                            let text = format!(
+                                "INSERT INTO computers VALUES ('t{t}n{n}', 'm{}')",
+                                (n * 7 + t) % 20
+                            );
+                            match run(db, &text) {
+                                Ok(_) | Err(Error::UnknownReference { .. }) => {}
+                                Err(e) => panic!("{text}: {e}"),
+                            }
+                        }
+                    });
+                }
+                let db = &db;
+                s.spawn(move || {
+                    for m in 0..20 {
+                        let text = format!("DELETE FROM makers WHERE key = 'm{m}'");
+                        match run(db, &text) {
+                            Ok(_) | Err(Error::StillReferenced { .. }) => {}
+                            Err(e) => panic!("{text}: {e}"),
+                        }
+                    }
+                });
+            });
+            let makers: HashSet<String> = rows(&db, "SELECT key FROM makers")
+                .into_iter()
+                .collect();
+            for row in rows(&db, "SELECT maker FROM computers") {
+                assert!(
+                    makers.contains(&row),
+                    "a computer names {row}, which is gone"
+                );
+            }
+        }
     }
 }

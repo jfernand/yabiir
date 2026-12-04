@@ -1,0 +1,250 @@
+#import "../template/isss.typ": *
+
+= Division <ch-division>
+
+#status[Draft. Division, `AND` and `EXISTS` subqueries are in `yabiir-sql`'s `catalog` module, and every
+output is a real run of this chapter's programs.]
+
+Every query so far has asked about rows that are there: the computers from 1982, the makers with a
+console, the pairs that match. Some questions are about _all_ of something. Which makers sold a
+computer in every year on a list? A maker qualifies by having rows for every year, and no single row
+says that. Codd's algebra has an operator for this kind of question, _division_ (÷) @codd1972. SQL
+doesn't have it.
+
+== Every year on the list
+
+`computers` has eleven rows, and `wanted` has two years:#footnote[The program is
+#repo("book/code/ch13/src/main.rs"), the `sql` of @ch-foreign-keys. Every run in this chapter is from
+#repo("book/code/ch13/run.sh"), and its output is in #repo("book/code/ch13/division.txt"). The code is
+in #repo("crates/yabiir-sql/src/catalog.rs").]
+
+#table(
+  columns: (auto, auto, auto),
+  [`maker`], [years in `computers`], [both of 1977 and 1985?],
+  [apple], [1977, 1980, 1984], [no],
+  [atari], [1979, 1979, 1985], [no],
+  [commodore], [1977, 1982, 1985], [yes],
+  [sinclair], [1982, 1984], [no],
+)
+
+The question: which makers have a computer from every year in `wanted`, which here means 1977 and 1985?
+Only `commodore` does.
+
+Take `R`, the pairs `(maker, year)` in `computers`, and `S`, the years in `wanted`. $R div S$ is the
+set of makers `a` such that `(a, s)` is in `R` for every `s` in `S`. It's the opposite of ×. Multiplying
+the makers by `S` gives every pair, and dividing those pairs by `S` gives the makers back.
+
+The definition says "for every", and the algebra has no ∀. Division can still be written with the
+other operators, though:
+
+$ R div S = pi_"maker" (R) - pi_"maker" ((pi_"maker" (R) times S) - R) $
+
+Read it from the inside:
+
+- $pi_"maker" (R) times S$ is what the makers would have if each sold in every wanted year.
+- Taking away $R$ leaves the pairs that are missing.
+- Projecting those onto `maker` gives every maker missing at least one year.
+- Those come off the list of all makers.
+
+"For all" becomes "not missing any", which is why the definition needs −.#footnote[@app-calculus goes
+the other way: Codd's reduction of the calculus to the algebra turns each ∀ into a division.]
+
+yabiir-sql can't run that expression as written, because a `FROM` reads tables, not queries. So it
+gets the operator itself.
+
+== DIVIDE BY
+
+The syntax is `DIVIDE BY` between two queries, in the place of a set operator. The right side's
+attributes have to match the left side's last ones, by position and domain, as for `UNION`. The answer
+has the rest of the left side's attributes:
+
+#output(title: "$ sql DIR \"SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted\" --sorted", size: 6.8pt)[```
+plan:
+  Divide (each group of the left side against the right)
+    Sort
+      From computers (table 1)
+        Project maker, year
+          FullScan (scan: the table's keys)
+    Sort
+      From wanted (table 2)
+        Project year
+          FullScan (scan: the table's keys)
+ maker
+-----------
+ commodore
+(1 row)
+rows visited: 13
+```]
+
+`DIVIDE BY` isn't SQL. It's yabiir-sql's own, so we have something to measure SQL's way against.
+
+Each side is sorted into a set, as for the set operators of @ch-tables. Sorted by `(maker, year)`, a
+maker's rows are next to each other, each once. So one pass over the left side reads each maker's
+group and counts the years that are in `wanted`. A maker whose count equals the size of `wanted` is in
+the answer. Thirteen records are read: eleven computers and two years.
+
+With nothing left over, there's nothing to divide into:
+
+#output(title: "$ sql DIR \"SELECT maker FROM computers DIVIDE BY SELECT year FROM wanted\"")[```
+error: the right side of DIVIDE BY has the attributes (year integer), which have to be the last of the left side's, and the left side has (maker text)
+```]
+
+== NOT EXISTS, twice
+
+SQL has no division and no ∀. It has ∃, as `EXISTS (subquery)`, which is true when the subquery returns
+a row. ∀ is "there isn't one that fails": $forall s : P(s) <=> not exists s : not P(s)$. Writing
+division that way takes two pieces yabiir-sql didn't have: a `WHERE` with more than one test, joined by
+`AND`, and a subquery that names the row being tested.
+
+The first is the plain one:
+
+#output(title: "$ sql DIR \"SELECT key FROM computers WHERE maker = 'atari' AND year = 1979\" --sorted", size: 6.8pt)[```
+plan:
+  Project computers.key
+    Filter computers.maker = 'atari' AND computers.year = 1979
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+ computers.key
+---------------
+ atari-400
+ atari-800
+(2 rows)
+rows visited: 11
+```]
+
+The second is a _correlated_ subquery. It names an attribute of the query around it, `c.maker`, so its
+answer is different for each row of `c`. These are the computers whose maker sold something in 1985:
+
+#output(title: "$ sql DIR \"SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = 1985)\" --sorted", size: 6.8pt)[```
+plan:
+  Project c.key
+    Filter EXISTS (subquery 1), each subquery once per row
+      From computers AS c (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1
+        Filter d.maker = c.maker AND d.year = 1985
+          From computers AS d (table 1)
+            FullScan (scan: the table's keys)
+ c.key
+-----------
+ amiga
+ atari-400
+ atari-800
+ atari-st
+ c64
+ pet
+(6 rows)
+rows visited: 132
+```]
+
+The plan runs the subquery once for every row of `c`, with that row's `maker` in place of `c.maker`.
+That's 11 records for `c`, and 11 for each of its 11 rows: 132. A name in the subquery is looked up in
+its own `FROM` first, and then in the queries around it, so `maker` alone would mean `d.maker`.
+
+Division is two of those, one inside the other. A maker qualifies if there's no wanted year for which
+there's no computer of that maker from that year:
+
+#output(title: "$ sql DIR \"SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE NOT EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))\" --sorted", size: 6.2pt)[```
+plan:
+  Distinct
+    Project c.maker
+      Filter NOT EXISTS (subquery 1), each subquery once per row
+        From computers AS c (table 1)
+          FullScan (scan: the table's keys)
+        Subquery 1
+          Filter NOT EXISTS (subquery 1), each subquery once per row
+            From wanted AS w (table 2)
+              FullScan (scan: the table's keys)
+            Subquery 1
+              Filter d.maker = c.maker AND d.year = w.year
+                From computers AS d (table 1)
+                  FullScan (scan: the table's keys)
+ c.maker
+-----------
+ commodore
+(1 row)
+rows visited: 275
+```]
+
+The same answer. The innermost subquery names two rows from outside it: `c` from two levels up and `w`
+from one. It's the formula of the last section in another form. The middle subquery finds the wanted
+years `c`'s maker is missing, and the outer `NOT EXISTS` keeps the makers that aren't missing any.
+
+It reads 275 records to `DIVIDE BY`'s 13. For each of the 11 computers it reads the 2 wanted years, and
+for each of those it reads all 11 computers again: $11 + 11 dot 2 + 11 dot 2 dot 11$.
+
+== An empty list
+
+With both rows deleted from `wanted`, every maker is the answer, both ways:
+
+#output(title: "$ sql DIR \"SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted\" --sorted", size: 6.8pt)[```
+ maker
+-----------
+ apple
+ atari
+ commodore
+ sinclair
+(4 rows)
+rows visited: 11
+```]
+
+That's the logic, not an accident. "Sold a computer in every year on the list" is true of anything when
+the list is empty, because there's no year to fail on. The double `NOT EXISTS` agrees: its middle
+subquery has no years to return, so every maker passes. The same `NOT EXISTS` query returns the same
+four makers, reading 11 records.
+
+== What it costs
+
+`computers` is built from `n` rows for `n / 4` makers. Each maker has a row for each year from 1980 to
+1983, except that every third maker has none for 1982, and `rows` counts what's left. `wanted` is 1980 and 1982, so two thirds of the
+makers are the answer:#footnote[The program is #repo("book/code/ch13/src/bin/division-cost.rs"). Each
+time is one run, and varies from run to run. The counts don't.]
+
+#output(title: "$ division-cost DIR")[```
+store     rows query        answer       read        ms
+hashed      36 divide            6         84       0.2
+hashed      36 not exists        6       4578       8.2
+hashed     366 divide           66        744       1.3
+hashed     366 not exists       66     408828     810.6
+sorted      36 divide            6         38       0.2
+sorted      36 not exists        6       2700       6.3
+sorted     366 divide           66        368       1.8
+sorted     366 not exists       66     269010     690.6
+```]
+
+In a sorted store, `DIVIDE BY` reads each table once: $n + m$ records, with `m` the size of `wanted`.
+The double `NOT EXISTS` reads $n + n m + n^2 m$. At 366 rows that's 269,010 records against 368, and
+ten times the rows is a hundred times the work, as for the product of @ch-product. In a hashed store
+every scan is a fold over the whole store, so both read more.
+
+Some of that is yabiir-sql being simple, and a better planner would cut it down:
+
+- *An `EXISTS` subquery runs to its end.* One row is enough to answer it, and a planner that stops at
+  the first is computing a _semi-join_: the rows of one table that have a match in the other.
+- *The subqueries scan every row.* `d.maker = c.maker` is an equality between two tables, the join
+  of @ch-join, hidden inside a subquery. A planner that turns `NOT EXISTS` into an _anti-join_ (the
+  rows with no match) can choose a lookup or a merge for it.
+
+What it can't change is the shape of the question. "For all" is written as two negations around a
+correlated subquery, and the planner has to see a division in it to run it as one.
+
+That's division: "for all", as an operator, and as SQL spells it without one.
+
+#takeaways(
+  [Division answers "for all": the rows of `R` that appear with every row of `S`.
+   $R div S = pi(R) - pi((pi(R) times S) - R)$.],
+  [SQL has no division. It writes ∀ as ¬∃¬: a `NOT EXISTS` around a correlated subquery around another
+   `NOT EXISTS`.],
+  [A correlated subquery names attributes of the query around it, and runs once for each of that
+   query's rows.],
+  [Dividing by an empty relation returns every candidate, because "for all" of nothing is true.],
+  [Measured: at 366 rows, `DIVIDE BY` reads 368 records and the double `NOT EXISTS` reads 269,010. The
+   first grows with `n`, the second with `n²`.],
+)
+
+#todo(
+  [Stop an `EXISTS` subquery at its first row (a semi-join), and plan `NOT EXISTS` as an anti-join.],
+  [`IN (subquery)` and `NOT IN`, and why `NOT IN` is the one @app-bags warns about.],
+  [A subquery in `FROM`, so the algebra's expression for ÷ runs as written.],
+  [Check what SQL implementations make of the double `NOT EXISTS`: whether any recognizes it as division.],
+)

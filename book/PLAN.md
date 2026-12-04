@@ -210,6 +210,11 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
 - **Codd:** in the 1972 algebra, because without it the algebra can't say "for all" directly.
 - **SQL:** has no `DIVIDE`; it's written with a double `NOT EXISTS`, and the book shows both.
 - **yabiir needs:** nothing new; it's built from the operators above.
+- **Status:** Chapter 13, *Division*, drafted (2026-12-04). `catalog` has `AND` in `WHERE`,
+  `[NOT] EXISTS` subqueries that name the rows around them (run once per row, to the end), and a
+  non-SQL `DIVIDE BY` between two queries (sort, then one pass over the groups). Measured in
+  `book/code/ch13/`: at 366 rows, 368 records for `DIVIDE BY` against 269,010 for the double
+  `NOT EXISTS`. No semi-/anti-join, no `IN`, no subquery in `FROM`.
 
 ### 9. The relational calculus
 

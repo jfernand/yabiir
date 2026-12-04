@@ -33,6 +33,7 @@
 #include "chapters/10-product.typ"
 #include "chapters/11-join.typ"
 #include "chapters/12-foreign-keys.typ"
+#include "chapters/13-division.typ"
 
 #appendices[
 #include "chapters/A-bags-and-nulls.typ"

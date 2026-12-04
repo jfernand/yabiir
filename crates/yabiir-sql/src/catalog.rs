@@ -6,9 +6,11 @@
 //! create    := CREATE TABLE name '(' attribute { ',' attribute } ')'
 //! insert-select := INSERT INTO name query
 //! attribute := name TEXT [REFERENCES name] | name INTEGER
-//! query     := select [ (UNION | INTERSECT | EXCEPT) select ]
-//! select    := SELECT [DISTINCT] fields FROM source { ',' source } [WHERE comparison]
+//! query     := select [ (UNION | INTERSECT | EXCEPT | DIVIDE BY) select ]
+//! select    := SELECT [DISTINCT] fields FROM source { ',' source }
+//!              [WHERE predicate { AND predicate }]
 //! source    := name [ [AS] name ]
+//! predicate := comparison | [NOT] EXISTS '(' select ')'
 //! comparison := field '=' literal | field '=' field | field BETWEEN literal AND literal
 //! field     := name | name '.' name
 //! ```
@@ -16,6 +18,11 @@
 //! A `FROM` list of more than one table is their Cartesian product, and its
 //! attributes are named `table.attribute`, or by the name `AS` gives the
 //! table. An attribute only one of the tables has can go unqualified.
+//!
+//! A subquery in `EXISTS` can name the attributes of the queries around it:
+//! it's run once for each of their rows. `DIVIDE BY` isn't SQL. It's Codd's
+//! division, ÷: the rows of the left side's first attributes that appear
+//! with every row of the right side in its last ones.
 //!
 //! The other statements are those of [`table`](crate::table), naming a table
 //! of the catalog. Every table has the attribute `key` first, in the domain
@@ -107,7 +114,19 @@ pub struct Product {
     pub distinct: bool,
     pub fields: Fields,
     pub sources: Vec<Source>,
-    pub condition: Option<Comparison>,
+    /// The tests of the `WHERE`, all of which a row has to pass.
+    pub conditions: Vec<Predicate>,
+}
+
+/// One test of a `WHERE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Predicate {
+    Compare(Comparison),
+    /// `[NOT] EXISTS (subquery)`: whether the subquery has any rows.
+    Exists {
+        negated: bool,
+        query: Box<Product>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +143,8 @@ pub struct Query {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOp {
+    /// Not a set operator, but written as one: `left DIVIDE BY right`.
+    Divide,
     Union,
     Intersect,
     Except,
@@ -240,6 +261,12 @@ fn query(p: &mut Parser) -> Result<Query, ParseError> {
         SetOp::Intersect
     } else if p.is_word("EXCEPT") {
         SetOp::Except
+    } else if p.is_word("DIVIDE") {
+        p.advance();
+        if !p.is_word("BY") {
+            return Err(p.error("BY"));
+        }
+        SetOp::Divide
     } else {
         return Ok(Query { left, right: None });
     };
@@ -248,8 +275,8 @@ fn query(p: &mut Parser) -> Result<Query, ParseError> {
     Ok(Query { left, right })
 }
 
-/// `SELECT [DISTINCT] fields FROM source {, source} [WHERE comparison]`.
-fn term(p: &mut Parser) -> Result<Term, ParseError> {
+/// `SELECT [DISTINCT] fields FROM source {, source} [WHERE predicate {AND predicate}]`.
+fn select(p: &mut Parser) -> Result<Product, ParseError> {
     let (distinct, fields) = table::projection(p)?;
     p.expect_word("FROM")?;
     let mut sources = vec![source(p)?];
@@ -257,11 +284,67 @@ fn term(p: &mut Parser) -> Result<Term, ParseError> {
         p.advance();
         sources.push(source(p)?);
     }
-    let condition = if p.is_word("WHERE") {
+    let mut conditions = Vec::new();
+    if p.is_word("WHERE") {
         p.advance();
-        Some(comparison(p)?)
-    } else {
-        None
+        conditions.push(predicate(p)?);
+        while p.is_word("AND") {
+            p.advance();
+            conditions.push(predicate(p)?);
+        }
+    }
+    Ok(Product {
+        distinct,
+        fields,
+        sources,
+        conditions,
+    })
+}
+
+/// `comparison | [NOT] EXISTS (select)`.
+fn predicate(p: &mut Parser) -> Result<Predicate, ParseError> {
+    let negated = p.is_word("NOT");
+    if negated {
+        p.advance();
+    }
+    if !p.is_word("EXISTS") {
+        if negated {
+            return Err(p.error("EXISTS"));
+        }
+        return Ok(Predicate::Compare(comparison(p)?));
+    }
+    p.advance();
+    if *p.peek() != Token::LeftParen {
+        return Err(p.error("'('"));
+    }
+    p.advance();
+    let query = Box::new(select(p)?);
+    if *p.peek() != Token::RightParen {
+        return Err(p.error("')'"));
+    }
+    p.advance();
+    Ok(Predicate::Exists { negated, query })
+}
+
+/// A `SELECT`: of one table, when it reads one under its own name and tests
+/// at most one attribute against a literal, and a product otherwise.
+fn term(p: &mut Parser) -> Result<Term, ParseError> {
+    let Product {
+        distinct,
+        fields,
+        sources,
+        mut conditions,
+    } = select(p)?;
+    let condition = match conditions.len() {
+        0 => None,
+        1 => match conditions.pop() {
+            Some(Predicate::Compare(c)) => Some(c),
+            other => {
+                conditions.extend(other);
+                None
+            }
+        },
+        _ => None,
     };
     let qualified = |name: &str| name.contains('.');
     let one_table = sources.len() == 1
@@ -275,7 +358,9 @@ fn term(p: &mut Parser) -> Result<Term, ParseError> {
                 .any(|n| qualified(n)),
         };
     match condition {
-        None if one_table => Ok(Term::One(one(sources, distinct, fields, None))),
+        None if one_table && conditions.is_empty() => {
+            Ok(Term::One(one(sources, distinct, fields, None)))
+        }
         Some(Comparison {
             field,
             against: Against::Literal(test),
@@ -285,12 +370,15 @@ fn term(p: &mut Parser) -> Result<Term, ParseError> {
             fields,
             Some(Condition { field, test }),
         ))),
-        condition => Ok(Term::Product(Product {
-            distinct,
-            fields,
-            sources,
-            condition,
-        })),
+        condition => {
+            conditions.extend(condition.map(Predicate::Compare));
+            Ok(Term::Product(Product {
+                distinct,
+                fields,
+                sources,
+                conditions,
+            }))
+        }
     }
 }
 
@@ -316,7 +404,7 @@ fn source(p: &mut Parser) -> Result<Source, ParseError> {
     let alias = if p.is_word("AS") {
         p.advance();
         Some(table::name(p, "a name for the table")?)
-    } else if ["UNION", "INTERSECT", "EXCEPT"]
+    } else if ["UNION", "INTERSECT", "EXCEPT", "DIVIDE"]
         .iter()
         .any(|w| p.is_word(w))
     {
@@ -722,12 +810,10 @@ impl<'a> Database<'a> {
         }
     }
 
-    /// Pick how to compute a product of two tables whose test is `a = b`,
-    /// with `a` in the first table and `b` in the second.
-    fn choose_join(&self, leaves: &[Leaf], filter: &Option<(usize, Check)>) -> Result<Join, Error> {
-        let Some((i, Check::Attribute(j))) = filter else {
-            return Ok(Join::Nested);
-        };
+    /// Pick how to compute a product of two tables with the test `i = j`,
+    /// on attributes of the product.
+    fn choose_join(&self, leaves: &[Leaf], i: usize, j: usize) -> Result<Join, Error> {
+        let (i, j) = (&i, &j);
         let width = leaves[0]
             .table
             .schema
@@ -795,8 +881,9 @@ impl<'a> Database<'a> {
     }
 
     /// Plan a product: every table read whole, the inner ones once per row
-    /// of the ones before them, then σ and π over the pairs.
-    fn product(&self, product: &Product) -> Result<ProductPlan, Error> {
+    /// of the ones before them, then σ and π over the pairs. `outer` are the
+    /// attributes of the queries around it, when it's a subquery.
+    fn product(&self, product: &Product, outer: &[(String, Domain)]) -> Result<ProductPlan, Error> {
         let mut leaves: Vec<Leaf> = Vec::new();
         let mut columns: Vec<(String, Domain)> = Vec::new();
         for source in &product.sources {
@@ -839,47 +926,65 @@ impl<'a> Database<'a> {
                 full_scan: self.full_scan(),
             });
         }
-        let filter = match &product.condition {
-            None => None,
-            Some(c) => {
-                let index = resolve(&columns, &c.field)?;
-                let check = match &c.against {
-                    Against::Literal(test) => {
-                        let literals: Vec<&Datum> = match test {
-                            Test::Equals(v) => vec![v],
-                            Test::Between(low, high) => vec![low, high],
-                        };
-                        for v in literals {
-                            if v.domain() != columns[index].1 {
-                                return Err(Error::Domain {
-                                    field: columns[index]
-                                        .0
-                                        .clone(),
-                                    domain: columns[index].1,
-                                    found: Sql(v).to_string(),
-                                });
-                            }
-                        }
-                        Check::Literal(test.clone())
-                    }
-                    Against::Attribute(other) => {
-                        let other = resolve(&columns, other)?;
-                        if columns[index].1 != columns[other].1 {
-                            return Err(Error::DifferentDomains {
-                                left: columns[index]
+        // A row is tested with the rows of the queries around it after it.
+        let env: Vec<(String, Domain)> = columns
+            .iter()
+            .chain(outer)
+            .cloned()
+            .collect();
+        let find = |name: &str| match resolve(&columns, name) {
+            Err(Error::NoSuchField(_)) => resolve(outer, name).map(|i| i + columns.len()),
+            found => found,
+        };
+        let mut filters = Vec::new();
+        for predicate in &product.conditions {
+            let c = match predicate {
+                Predicate::Compare(c) => c,
+                Predicate::Exists { negated, query } => {
+                    filters.push(Filter::Exists {
+                        negated: *negated,
+                        plan: Box::new(self.product(query, &env)?),
+                    });
+                    continue;
+                }
+            };
+            let index = find(&c.field)?;
+            let check = match &c.against {
+                Against::Literal(test) => {
+                    let literals: Vec<&Datum> = match test {
+                        Test::Equals(v) => vec![v],
+                        Test::Between(low, high) => vec![low, high],
+                    };
+                    for v in literals {
+                        if v.domain() != env[index].1 {
+                            return Err(Error::Domain {
+                                field: env[index]
                                     .0
                                     .clone(),
-                                right: columns[other]
-                                    .0
-                                    .clone(),
+                                domain: env[index].1,
+                                found: Sql(v).to_string(),
                             });
                         }
-                        Check::Attribute(other)
                     }
-                };
-                Some((index, check))
-            }
-        };
+                    Check::Literal(test.clone())
+                }
+                Against::Attribute(other) => {
+                    let other = find(other)?;
+                    if env[index].1 != env[other].1 {
+                        return Err(Error::DifferentDomains {
+                            left: env[index]
+                                .0
+                                .clone(),
+                            right: env[other]
+                                .0
+                                .clone(),
+                        });
+                    }
+                    Check::Attribute(other)
+                }
+            };
+            filters.push(Filter::Compare(index, check));
+        }
         let project = match &product.fields {
             Fields::All => None,
             Fields::Named(names) => Some(
@@ -889,11 +994,30 @@ impl<'a> Database<'a> {
                     .collect::<Result<Vec<_>, _>>()?,
             ),
         };
-        let join = self.choose_join(&leaves, &filter)?;
+        // The first equality between the two tables, if there are two, can
+        // be computed as a join, which then takes the place of its test.
+        let width = columns.len();
+        let equality = filters
+            .iter()
+            .position(|f| matches!(f, Filter::Compare(i, Check::Attribute(j)) if *i < width && *j < width));
+        let join = match equality {
+            Some(at) => {
+                let Filter::Compare(i, Check::Attribute(j)) = &filters[at] else {
+                    unreachable!("found above");
+                };
+                let join = self.choose_join(&leaves, *i, *j)?;
+                if join != Join::Nested {
+                    filters.remove(at);
+                }
+                join
+            }
+            None => Join::Nested,
+        };
         Ok(ProductPlan {
             leaves,
             columns,
-            filter: if join == Join::Nested { filter } else { None },
+            outer: outer.to_vec(),
+            filters,
             join,
             project,
             distinct: product.distinct,
@@ -909,7 +1033,7 @@ impl<'a> Database<'a> {
                 Ok((Node::Leaf(Box::new(leaf)), attributes))
             }
             Term::Product(product) => {
-                let plan = self.product(product)?;
+                let plan = self.product(product, &[])?;
                 let attributes = plan.attributes();
                 Ok((Node::Product(Box::new(plan)), attributes))
             }
@@ -933,6 +1057,9 @@ impl<'a> Database<'a> {
             return Ok((QueryPlan::One(left), l));
         };
         let (right, r) = self.node(right)?;
+        if *op == SetOp::Divide {
+            return self.divide(left, l, right, r);
+        }
         if !l
             .iter()
             .map(|(_, d)| d)
@@ -960,6 +1087,55 @@ impl<'a> Database<'a> {
                 right: side(right),
             },
             l,
+        ))
+    }
+
+    fn side(&self, node: Node) -> Side {
+        let sorted_store = self
+            .store
+            .key_order()
+            == KeyOrder::Sorted;
+        Side {
+            sort: !(sorted_store && node.in_key_order()),
+            node,
+        }
+    }
+
+    /// Plan `left DIVIDE BY right`: the right side's attributes have to be
+    /// the last of the left side's, in the same domains, and the answer has
+    /// the left side's others.
+    fn divide(
+        &self,
+        left: Node,
+        l: Vec<(String, Domain)>,
+        right: Node,
+        r: Vec<(String, Domain)>,
+    ) -> Result<(QueryPlan, Vec<(String, Domain)>), Error> {
+        let Some(split) = l
+            .len()
+            .checked_sub(r.len())
+            .filter(|&n| {
+                n > 0
+                    && l[n..]
+                        .iter()
+                        .map(|(_, d)| d)
+                        .eq(r
+                            .iter()
+                            .map(|(_, d)| d))
+            })
+        else {
+            return Err(Error::NotDivisible {
+                left: describe(&l),
+                right: describe(&r),
+            });
+        };
+        Ok((
+            QueryPlan::Divide {
+                left: self.side(left),
+                right: self.side(right),
+                split,
+            },
+            l[..split].to_vec(),
         ))
     }
 
@@ -1081,8 +1257,9 @@ impl<'a> Database<'a> {
         Ok((rows, visited))
     }
 
-    fn run_product(&self, plan: &ProductPlan) -> Result<Rows, Error> {
-        let (mut rows, visited) = match plan.join {
+    /// The product's rows, with `outer` the row of the queries around it.
+    fn run_product(&self, plan: &ProductPlan, outer: &[Datum]) -> Result<Rows, Error> {
+        let (mut rows, mut visited) = match plan.join {
             Join::Nested => self.run_nested(plan)?,
             Join::Lookup {
                 inner,
@@ -1090,11 +1267,41 @@ impl<'a> Database<'a> {
             } => self.run_lookup(plan, inner, outer_attribute)?,
             Join::Merge { attributes, sort } => self.run_merge(plan, attributes, sort)?,
         };
-        if let Some((index, check)) = &plan.filter {
-            rows.retain(|row| match check {
-                Check::Literal(test) => test.holds_for(&row[*index]),
-                Check::Attribute(other) => row[*index] == row[*other],
-            });
+        if !plan
+            .filters
+            .is_empty()
+        {
+            let mut kept = Vec::new();
+            'rows: for row in rows {
+                // Only a subquery's tests need the rows around it.
+                let env: std::borrow::Cow<[Datum]> = if outer.is_empty() {
+                    std::borrow::Cow::Borrowed(&row)
+                } else {
+                    row.iter()
+                        .chain(outer)
+                        .cloned()
+                        .collect()
+                };
+                for filter in &plan.filters {
+                    let holds = match filter {
+                        Filter::Compare(i, Check::Literal(test)) => test.holds_for(&env[*i]),
+                        Filter::Compare(i, Check::Attribute(j)) => env[*i] == env[*j],
+                        Filter::Exists { negated, plan } => {
+                            let found = self.run_product(plan, &env)?;
+                            visited += found.visited;
+                            found
+                                .rows
+                                .is_empty()
+                                == *negated
+                        }
+                    };
+                    if !holds {
+                        continue 'rows;
+                    }
+                }
+                kept.push(row);
+            }
+            rows = kept;
         }
         if let Some(indices) = &plan.project {
             rows = rows
@@ -1125,7 +1332,7 @@ impl<'a> Database<'a> {
     fn run_node(&self, node: &Node) -> Result<Rows, Error> {
         match node {
             Node::Leaf(leaf) => self.run_leaf(leaf),
-            Node::Product(plan) => self.run_product(plan),
+            Node::Product(plan) => self.run_product(plan, &[]),
         }
     }
 
@@ -1153,6 +1360,34 @@ impl<'a> Database<'a> {
                     columns: left.columns,
                     visited: left.visited + right.visited,
                     rows: merge(*op, left.rows, right.rows),
+                })
+            }
+            QueryPlan::Divide { left, right, split } => {
+                let left = self.run_side(left)?;
+                let right = self.run_side(right)?;
+                let divisor: std::collections::HashSet<&[Datum]> = right
+                    .rows
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect();
+                // The left side is sorted, so the rows that share their
+                // first attributes are together, each once.
+                let rows = left
+                    .rows
+                    .chunk_by(|a, b| a[..*split] == b[..*split])
+                    .filter(|group| {
+                        group
+                            .iter()
+                            .filter(|row| divisor.contains(&row[*split..]))
+                            .count()
+                            == divisor.len()
+                    })
+                    .map(|group| group[0][..*split].to_vec())
+                    .collect();
+                Ok(Rows {
+                    columns: left.columns[..*split].to_vec(),
+                    visited: left.visited + right.visited,
+                    rows,
                 })
             }
         }
@@ -1468,13 +1703,28 @@ enum Check {
     Attribute(usize),
 }
 
+/// One test of a product's `WHERE`. Attributes are numbered across the
+/// product's own and then those of the queries around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Filter {
+    Compare(usize, Check),
+    /// A subquery, run once for each row the test sees.
+    Exists {
+        negated: bool,
+        plan: Box<ProductPlan>,
+    },
+}
+
 /// σ and π over the product of several tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductPlan {
     leaves: Vec<Leaf>,
     /// Every attribute of the product, as `table.attribute`.
     columns: Vec<(String, Domain)>,
-    filter: Option<(usize, Check)>,
+    /// The attributes of the queries around a subquery, which its tests can
+    /// name after its own.
+    outer: Vec<(String, Domain)>,
+    filters: Vec<Filter>,
     join: Join,
     project: Option<Vec<usize>>,
     distinct: bool,
@@ -1584,7 +1834,18 @@ pub struct Side {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryPlan {
     One(Node),
-    Set { op: SetOp, left: Side, right: Side },
+    Set {
+        op: SetOp,
+        left: Side,
+        right: Side,
+    },
+    /// The left side's rows grouped by their first `split` attributes, and
+    /// each group checked against the right side.
+    Divide {
+        left: Side,
+        right: Side,
+        split: usize,
+    },
 }
 
 /// Whether the rows of `plan`, over a sorted store, come out in order. The
@@ -1603,6 +1864,7 @@ fn merge(op: SetOp, left: Vec<Vec<Datum>>, right: Vec<Vec<Datum>>) -> Vec<Vec<Da
         SetOp::Union => (true, true, true),
         SetOp::Intersect => (false, true, false),
         SetOp::Except => (true, false, false),
+        SetOp::Divide => unreachable!("division isn't a merge"),
     };
     let mut out = Vec::new();
     let mut left = left
@@ -1639,17 +1901,25 @@ impl fmt::Display for QueryPlan {
             QueryPlan::One(node) => node.explain(f, 0),
             QueryPlan::Set { op, left, right } => {
                 writeln!(f, "{op:?} (merge)")?;
-                for side in [left, right] {
-                    if side.sort {
-                        writeln!(f, "  Sort")?;
-                    }
-                    side.node
-                        .explain(f, 1 + usize::from(side.sort))?;
-                }
-                Ok(())
+                sides(f, [left, right])
+            }
+            QueryPlan::Divide { left, right, .. } => {
+                writeln!(f, "Divide (each group of the left side against the right)")?;
+                sides(f, [left, right])
             }
         }
     }
+}
+
+fn sides(f: &mut fmt::Formatter<'_>, sides: [&Side; 2]) -> fmt::Result {
+    for side in sides {
+        if side.sort {
+            writeln!(f, "  Sort")?;
+        }
+        side.node
+            .explain(f, 1 + usize::from(side.sort))?;
+    }
+    Ok(())
 }
 
 impl Leaf {
@@ -1686,24 +1956,70 @@ impl ProductPlan {
             line(f, depth, format!("Project {}", names.join(", ")))?;
             depth += 1;
         }
-        if let Some((index, check)) = &self.filter {
-            let name = &self.columns[*index].0;
-            let test = match check {
-                Check::Literal(Test::Equals(v)) => format!("= {}", Sql(v)),
-                Check::Literal(Test::Between(low, high)) => {
-                    format!("BETWEEN {} AND {}", Sql(low), Sql(high))
+        let env = |i: usize| {
+            self.columns
+                .iter()
+                .chain(&self.outer)
+                .nth(i)
+                .map_or("?", |(n, _)| n.as_str())
+        };
+        let mut subqueries = Vec::new();
+        let mut tests = Vec::new();
+        for filter in &self.filters {
+            tests.push(match filter {
+                Filter::Compare(i, Check::Literal(Test::Equals(v))) => {
+                    format!("{} = {}", env(*i), Sql(v))
                 }
-                Check::Attribute(other) => format!("= {}", self.columns[*other].0),
+                Filter::Compare(i, Check::Literal(Test::Between(low, high))) => {
+                    format!("{} BETWEEN {} AND {}", env(*i), Sql(low), Sql(high))
+                }
+                Filter::Compare(i, Check::Attribute(j)) => format!("{} = {}", env(*i), env(*j)),
+                Filter::Exists { negated, plan } => {
+                    subqueries.push(plan);
+                    let not = if *negated { "NOT " } else { "" };
+                    format!("{not}EXISTS (subquery {})", subqueries.len())
+                }
+            });
+        }
+        if !tests.is_empty() {
+            let once = if subqueries.is_empty() {
+                ""
+            } else {
+                ", each subquery once per row"
             };
-            line(f, depth, format!("Filter {name} {test}"))?;
+            line(f, depth, format!("Filter {}{once}", tests.join(" AND ")))?;
             depth += 1;
         }
+        self.explain_rows(f, depth)?;
+        for (n, plan) in subqueries
+            .into_iter()
+            .enumerate()
+        {
+            line(f, depth, format!("Subquery {}", n + 1))?;
+            plan.explain(f, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// The rows the tests see: the tables, and how they're combined.
+    fn explain_rows(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        let line = |f: &mut fmt::Formatter<'_>, depth: usize, text: String| {
+            writeln!(f, "{}{text}", "  ".repeat(depth))
+        };
         let name = |i: usize| {
             self.columns[i]
                 .0
                 .as_str()
         };
         match self.join {
+            Join::Nested
+                if self
+                    .leaves
+                    .len()
+                    == 1 =>
+            {
+                self.leaves[0].explain(f, depth)?
+            }
             Join::Nested => {
                 line(
                     f,
@@ -2673,6 +2989,121 @@ mod tests {
                     "a computer names {row}, which is gone"
                 );
             }
+        }
+    }
+
+    const NOT_EXISTS: &str = "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS \
+        (SELECT * FROM wanted w WHERE NOT EXISTS \
+        (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))";
+    const DIVIDE: &str = "SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted";
+
+    /// Division, both ways, agrees with the makers whose years include
+    /// every wanted year, over many small random tables.
+    #[test]
+    fn division_and_double_not_exists_agree() {
+        use std::hash::{BuildHasher, RandomState};
+        let random = RandomState::new();
+        for order in ORDERS {
+            for round in 0..20u64 {
+                let r = |n: u64| random.hash_one((round, n));
+                let dir = TempDir::new();
+                let store = open(&dir, order);
+                let db = Database::open(&store).unwrap();
+                run(&db, "CREATE TABLE computers (maker TEXT, year INTEGER)").unwrap();
+                run(&db, "CREATE TABLE wanted (year INTEGER)").unwrap();
+                let mut sold: BTreeSet<(String, i64)> = BTreeSet::new();
+                for n in 0..(r(0) % 12) {
+                    let maker = format!("m{}", r(100 + n) % 4);
+                    let year = 1980 + (r(200 + n) % 4) as i64;
+                    run(
+                        &db,
+                        &format!("INSERT INTO computers VALUES ('k{n}', '{maker}', {year})"),
+                    )
+                    .unwrap();
+                    sold.insert((maker, year));
+                }
+                let mut wanted = BTreeSet::new();
+                for n in 0..(r(1) % 3) {
+                    let year = 1980 + (r(300 + n) % 4) as i64;
+                    if wanted.insert(year) {
+                        run(
+                            &db,
+                            &format!("INSERT INTO wanted VALUES ('y{year}', {year})"),
+                        )
+                        .unwrap();
+                    }
+                }
+                let expected: Vec<String> = sold
+                    .iter()
+                    .map(|(m, _)| m.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|m| {
+                        wanted
+                            .iter()
+                            .all(|y| sold.contains(&(m.clone(), *y)))
+                    })
+                    .collect();
+                assert_eq!(rows(&db, DIVIDE), expected, "{order:?} {sold:?} {wanted:?}");
+                assert_eq!(
+                    rows(&db, NOT_EXISTS),
+                    expected,
+                    "{order:?} {sold:?} {wanted:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn subqueries_name_the_rows_around_them() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Sorted);
+        let db = Database::open(&store).unwrap();
+        fill(&db);
+        // Computers whose key is also a console's.
+        let both = "SELECT c.key FROM computers c WHERE EXISTS \
+            (SELECT * FROM consoles k WHERE k.key = c.key)";
+        assert_eq!(rows(&db, both), ["c64"]);
+        let only = "SELECT c.key FROM computers c WHERE NOT EXISTS \
+            (SELECT * FROM consoles k WHERE k.key = c.key)";
+        assert_eq!(rows(&db, only), ["msx"]);
+        // An unqualified name is the subquery's own first.
+        let own = "SELECT key FROM computers WHERE EXISTS \
+            (SELECT * FROM consoles WHERE year = 1983)";
+        assert_eq!(rows(&db, own), ["c64", "msx"]);
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT key FROM computers WHERE maker = 'ascii' AND year = 1983"
+            ),
+            ["msx"]
+        );
+        assert!(
+            rows(
+                &db,
+                "SELECT key FROM computers WHERE maker = 'ascii' AND year = 1982"
+            )
+            .is_empty()
+        );
+        for (text, check) in [
+            (
+                "SELECT maker FROM computers DIVIDE BY SELECT year FROM consoles",
+                (|e: &Error| matches!(e, Error::NotDivisible { .. })) as fn(&Error) -> bool,
+            ),
+            (
+                "SELECT year FROM computers DIVIDE BY SELECT year FROM consoles",
+                |e| matches!(e, Error::NotDivisible { .. }),
+            ),
+            ("SELECT key FROM computers WHERE NOT key = 'c64'", |e| {
+                matches!(e, Error::Parse(_))
+            }),
+            (
+                "SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles WHERE x = 1)",
+                |e| matches!(e, Error::NoSuchField(_)),
+            ),
+        ] {
+            let e = run(&db, text).unwrap_err();
+            assert!(check(&e), "{text}: {e}");
         }
     }
 }

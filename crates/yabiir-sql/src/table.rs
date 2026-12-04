@@ -273,6 +273,12 @@ pub enum Error {
         expected: String,
         found: String,
     },
+    /// `DIVIDE BY` whose right side's attributes aren't the last ones of its
+    /// left side.
+    NotDivisible {
+        left: String,
+        right: String,
+    },
     /// A foreign key in a domain other than text, which every key is in.
     ReferenceDomain {
         attribute: String,
@@ -345,6 +351,11 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "{table} has the attributes ({expected}), and the query gives ({found})"
+            ),
+            Error::NotDivisible { left, right } => write!(
+                f,
+                "the right side of DIVIDE BY has the attributes ({right}), which have to be the last \
+                 of the left side's, and the left side has ({left})"
             ),
             Error::ReferenceDomain { attribute, table } => write!(
                 f,

@@ -942,7 +942,14 @@ impl<'a> Database<'a> {
                 Predicate::Compare(c) => c,
                 Predicate::Exists { negated, query } => {
                     let plan = self.product(query, &env)?;
-                    filters.push(self.exists(*negated, plan));
+                    // Rows come out in key order: a merge can follow them.
+                    let ordered = leaves.len() == 1
+                        && in_key_order(&leaves[0].plan)
+                        && self
+                            .store
+                            .key_order()
+                            == KeyOrder::Sorted;
+                    filters.push(self.exists(*negated, plan, ordered));
                     continue;
                 }
             };
@@ -1088,44 +1095,85 @@ impl<'a> Database<'a> {
         ))
     }
 
-    /// Plan `[NOT] EXISTS (plan)`. A subquery whose only tests on the rows
-    /// around it are equalities with its own attributes doesn't need to run
-    /// once per row. When the equality is on the key of its one table, each
-    /// row does a `get`; otherwise the subquery runs once into a hash set.
-    fn exists(&self, negated: bool, mut plan: ProductPlan) -> Filter {
+    /// Plan `[NOT] EXISTS (plan)`. A test in the subquery that names only
+    /// the row around it moves out, to be checked before the subquery runs.
+    /// A subquery whose other tests on that row are equalities with its own
+    /// attributes doesn't need to run once per row. When the equality is on
+    /// the key of its one table, each row does a `get`, or, when the rows
+    /// around it come in key order too, the two are merged. Otherwise it runs
+    /// once into a hash set. A subquery that needs the row around it any other
+    /// way runs once for each value of the attributes it names.
+    fn exists(&self, negated: bool, mut plan: ProductPlan, ordered: bool) -> Filter {
+        if self.join == Some(JoinMethod::Product) {
+            return Filter::Exists {
+                negated,
+                plan: Box::new(plan),
+                semi: Semi::Nested { names: None },
+                guard: Vec::new(),
+            };
+        }
         let width = plan
             .columns
             .len();
         let mut own = Vec::new();
         let mut probe = Vec::new();
+        let mut guard = Vec::new();
+        let mut kept = Vec::new();
         let mut rest = Vec::new();
         let mut correlated = false;
-        for filter in &plan.filters {
-            match filter {
+        let mut nested = false;
+        for filter in plan
+            .filters
+            .drain(..)
+        {
+            let uses = filter.uses();
+            match &filter {
+                Filter::Compare(i, check)
+                    if uses
+                        .iter()
+                        .all(|&u| u >= width) =>
+                {
+                    let check = match check {
+                        Check::Attribute(j) => Check::Attribute(j - width),
+                        literal => literal.clone(),
+                    };
+                    guard.push(Filter::Compare(i - width, check));
+                    continue;
+                }
                 Filter::Compare(i, Check::Attribute(j)) if (*i < width) != (*j < width) => {
                     own.push(*i.min(j));
                     probe.push(*i.max(j) - width);
-                    continue;
                 }
-                Filter::Compare(i, check) => {
-                    correlated |=
-                        *i >= width || matches!(check, Check::Attribute(j) if *j >= width);
+                _ => {
+                    correlated |= uses
+                        .iter()
+                        .any(|&u| u >= width);
+                    nested |= matches!(filter, Filter::Exists { .. });
+                    rest.push(filter.clone());
                 }
-                // It could name the rows around this one.
-                Filter::Exists { .. } => correlated = true,
             }
-            rest.push(filter.clone());
+            kept.push(filter);
         }
-        let semi = if correlated || self.join == Some(JoinMethod::Product) {
-            Semi::Nested
+        let semi = if correlated {
+            plan.filters = kept;
+            Semi::Nested {
+                names: Some(plan.uses()),
+            }
         } else if plan
             .leaves
             .len()
             == 1
             && own == [0]
+            && !nested
         {
             plan.filters = rest;
-            Semi::Lookup { probe: probe[0] }
+            let merge = ordered && probe[0] == 0;
+            match self.join {
+                Some(JoinMethod::Lookup) => Semi::Lookup { probe: probe[0] },
+                _ if merge => Semi::Merge,
+                Some(JoinMethod::Merge) | None => Semi::Lookup { probe: probe[0] },
+                Some(JoinMethod::Product) => unreachable!("handled above"),
+            }
         } else {
             plan.filters = rest;
             plan.project = None;
@@ -1136,6 +1184,7 @@ impl<'a> Database<'a> {
             negated,
             plan: Box::new(plan),
             semi,
+            guard,
         }
     }
 
@@ -1322,7 +1371,7 @@ impl<'a> Database<'a> {
     ) -> Result<std::rc::Rc<std::collections::HashSet<Vec<Datum>>>, Error> {
         let id = plan as *const ProductPlan as usize;
         if let Some(set) = memo
-            .0
+            .sets
             .borrow()
             .get(&id)
         {
@@ -1340,7 +1389,7 @@ impl<'a> Database<'a> {
             })
             .collect();
         let set = std::rc::Rc::new(set);
-        memo.0
+        memo.sets
             .borrow_mut()
             .insert(id, set.clone());
         Ok(set)
@@ -1364,6 +1413,28 @@ impl<'a> Database<'a> {
             .filters
             .is_empty()
         {
+            // A merge reads its subquery's table once, before the rows.
+            let mut merges = Vec::new();
+            for filter in &plan.filters {
+                merges.push(match filter {
+                    Filter::Exists {
+                        plan,
+                        semi: Semi::Merge,
+                        ..
+                    } if !rows.is_empty() => {
+                        let found = self.run_leaf(&plan.leaves[0])?;
+                        visited += found.visited;
+                        let keys: Vec<Datum> = found
+                            .rows
+                            .into_iter()
+                            .filter(|row| passes(&plan.filters, row))
+                            .map(|row| row[0].clone())
+                            .collect();
+                        Some((keys, 0))
+                    }
+                    _ => None,
+                });
+            }
             let mut kept = Vec::new();
             'rows: for row in rows {
                 // Only a subquery's tests need the rows around it.
@@ -1375,22 +1446,65 @@ impl<'a> Database<'a> {
                         .cloned()
                         .collect()
                 };
-                for filter in &plan.filters {
+                for (f, filter) in plan
+                    .filters
+                    .iter()
+                    .enumerate()
+                {
                     let holds = match filter {
                         Filter::Compare(i, Check::Literal(test)) => test.holds_for(&env[*i]),
                         Filter::Compare(i, Check::Attribute(j)) => env[*i] == env[*j],
+                        Filter::Exists { negated, guard, .. } if !passes(guard, &env) => *negated,
                         Filter::Exists {
                             negated,
                             plan,
                             semi,
+                            ..
                         } => {
                             let found = match semi {
-                                Semi::Nested => {
+                                Semi::Nested { names: None } => {
                                     let found = self.run_product_in(plan, &env, memo)?;
                                     visited += found.visited;
                                     !found
                                         .rows
                                         .is_empty()
+                                }
+                                Semi::Nested { names: Some(names) } => {
+                                    let key = (
+                                        &**plan as *const ProductPlan as usize,
+                                        names
+                                            .iter()
+                                            .map(|&i| env[i].clone())
+                                            .collect::<Vec<_>>(),
+                                    );
+                                    let known = memo
+                                        .answers
+                                        .borrow()
+                                        .get(&key)
+                                        .copied();
+                                    match known {
+                                        Some(found) => found,
+                                        None => {
+                                            let found = self.run_product_in(plan, &env, memo)?;
+                                            visited += found.visited;
+                                            let found = !found
+                                                .rows
+                                                .is_empty();
+                                            memo.answers
+                                                .borrow_mut()
+                                                .insert(key, found);
+                                            found
+                                        }
+                                    }
+                                }
+                                Semi::Merge => {
+                                    let Some((keys, at)) = &mut merges[f] else {
+                                        unreachable!("read before the rows");
+                                    };
+                                    while *at < keys.len() && keys[*at] < env[0] {
+                                        *at += 1;
+                                    }
+                                    *at < keys.len() && keys[*at] == env[0]
                                 }
                                 Semi::Lookup { probe } => {
                                     let Datum::Text(key) = &env[*probe] else {
@@ -1840,15 +1954,50 @@ enum Filter {
         negated: bool,
         plan: Box<ProductPlan>,
         semi: Semi,
+        /// Tests moved out of the subquery, which name only the row around
+        /// it. A row that fails them doesn't run the subquery.
+        guard: Vec<Filter>,
     },
+}
+
+impl Filter {
+    /// The attributes the test names, in the numbering of the product it's
+    /// in: its own, then those of the rows around it.
+    fn uses(&self) -> std::collections::BTreeSet<usize> {
+        match self {
+            Filter::Compare(i, Check::Attribute(j)) => [*i, *j].into(),
+            Filter::Compare(i, Check::Literal(_)) => [*i].into(),
+            Filter::Exists {
+                plan, semi, guard, ..
+            } => {
+                let mut uses = plan.uses();
+                if let Semi::Lookup { probe } = semi {
+                    uses.insert(*probe);
+                }
+                if let Semi::Hash { probe, .. } = semi {
+                    uses.extend(probe);
+                }
+                if let Semi::Merge = semi {
+                    uses.insert(0);
+                }
+                for g in guard {
+                    uses.extend(g.uses());
+                }
+                uses
+            }
+        }
+    }
 }
 
 /// How an `EXISTS` is computed. With `NOT`, it's an anti-join: the rows
 /// with no match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Semi {
-    /// The subquery runs once for each row, to its end.
-    Nested,
+    /// The subquery runs to its end: once for each row, or, with `names`,
+    /// once for each value of the attributes of the rows around it it names.
+    Nested {
+        names: Option<std::collections::BTreeSet<usize>>,
+    },
     /// The subquery's one table, by its key, which attribute `probe` of
     /// the row around it names: one `get` per row. The plan's tests are
     /// the subquery's others.
@@ -1857,16 +2006,22 @@ enum Semi {
     /// around it, and the values of its attributes `own` go in a hash set.
     /// Each row looks up its attributes `probe` there.
     Hash { own: Vec<usize>, probe: Vec<usize> },
+    /// The subquery's one table, read once in key order, and walked with the
+    /// rows around it, which come in order of their key too. The equality is
+    /// key = key.
+    Merge,
 }
 
-/// The hash sets of the `EXISTS` subqueries run so far, by plan, so each
-/// is built once per statement.
+/// What the `EXISTS` subqueries have computed so far, by plan, so each is
+/// computed once per statement: the hash sets, and the answers for each
+/// value of the attributes a subquery names.
 #[derive(Default)]
-struct Memo(
-    std::cell::RefCell<
+struct Memo {
+    sets: std::cell::RefCell<
         std::collections::HashMap<usize, std::rc::Rc<std::collections::HashSet<Vec<Datum>>>>,
     >,
-);
+    answers: std::cell::RefCell<std::collections::HashMap<(usize, Vec<Datum>), bool>>,
+}
 
 /// σ and π over the product of several tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1903,6 +2058,20 @@ enum Join {
 }
 
 impl ProductPlan {
+    /// The attributes of the rows around it that its tests name, numbered
+    /// as in those rows.
+    fn uses(&self) -> std::collections::BTreeSet<usize> {
+        let width = self
+            .columns
+            .len();
+        self.filters
+            .iter()
+            .flat_map(Filter::uses)
+            .filter(|&u| u >= width)
+            .map(|u| u - width)
+            .collect()
+    }
+
     /// The position of table `leaf`'s first attribute in the product.
     fn offset(&self, leaf: usize) -> usize {
         self.leaves[..leaf]
@@ -1929,6 +2098,10 @@ impl ProductPlan {
     }
 }
 
+/// A subquery of a plan, as its explanation needs it: `NOT`, its plan, how
+/// it's run, and the tests moved out of it.
+type Subquery<'p> = (bool, &'p ProductPlan, &'p Semi, &'p Vec<Filter>);
+
 /// Whether `row` passes tests that name only its own attributes.
 fn passes(filters: &[Filter], row: &[Datum]) -> bool {
     filters
@@ -1936,7 +2109,7 @@ fn passes(filters: &[Filter], row: &[Datum]) -> bool {
         .all(|filter| match filter {
             Filter::Compare(i, Check::Literal(test)) => test.holds_for(&row[*i]),
             Filter::Compare(i, Check::Attribute(j)) => row[*i] == row[*j],
-            Filter::Exists { .. } => unreachable!("a lookup's subquery has no subquery"),
+            Filter::Exists { .. } => unreachable!("only tests of attributes are checked here"),
         })
 }
 
@@ -2127,30 +2300,59 @@ impl ProductPlan {
             depth += 1;
         }
         self.explain_rows(f, depth)?;
-        for (n, (negated, plan, semi)) in subqueries
+        for (n, (negated, plan, semi, guard)) in subqueries
             .into_iter()
             .enumerate()
         {
             let n = n + 1;
-            let join = if negated { "anti-join" } else { "semi-join" };
-            let names = |indices: &[usize], plan: &ProductPlan| -> String {
-                indices
-                    .iter()
-                    .map(|&i| plan.name(i))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            let only = if guard.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", only for rows with {}",
+                    self.tests(guard, &mut Vec::new())
+                )
             };
+            let join = if negated { "anti-join" } else { "semi-join" };
             match semi {
-                Semi::Nested => {
+                Semi::Nested { names } => {
+                    let once = match names {
+                        None => "per row".to_string(),
+                        Some(names) => {
+                            let names: Vec<usize> = names
+                                .iter()
+                                .copied()
+                                .collect();
+                            format!("for each value of {}", self.names(&names))
+                        }
+                    };
                     line(
                         f,
                         depth,
-                        format!("Subquery {n} (run once per row, to its end)"),
+                        format!("Subquery {n} (run once {once}, to its end{only})"),
                     )?;
                     plan.explain(f, depth + 1)?;
                 }
+                Semi::Merge => {
+                    line(
+                        f,
+                        depth,
+                        format!(
+                            "Subquery {n} ({join} by merge on {} = {}: both in key order{only})",
+                            plan.name(0),
+                            self.name(0)
+                        ),
+                    )?;
+                    let mut depth = depth + 1;
+                    let tests = plan.tests(&plan.filters, &mut Vec::new());
+                    if !tests.is_empty() {
+                        line(f, depth, format!("Filter {tests}"))?;
+                        depth += 1;
+                    }
+                    plan.leaves[0].explain(f, depth)?;
+                }
                 Semi::Lookup { probe } => {
-                    line(f, depth, format!("Subquery {n} ({join} by lookup)"))?;
+                    line(f, depth, format!("Subquery {n} ({join} by lookup{only})"))?;
                     let mut depth = depth + 1;
                     let tests = plan.tests(&plan.filters, &mut Vec::new());
                     if !tests.is_empty() {
@@ -2180,14 +2382,22 @@ impl ProductPlan {
                         format!("Get {} (get: one lookup per row)", self.name(*probe)),
                     )?;
                 }
+                Semi::Hash { own, .. } if own.is_empty() => {
+                    line(
+                        f,
+                        depth,
+                        format!("Subquery {n} (names no row around it: run once{only})"),
+                    )?;
+                    plan.explain(f, depth + 1)?;
+                }
                 Semi::Hash { own, probe } => {
                     line(
                         f,
                         depth,
                         format!(
-                            "Subquery {n} (hash {join} on {} = {}: run once)",
-                            names(own, plan),
-                            names(probe, self)
+                            "Subquery {n} (hash {join} on {} = {}: run once{only})",
+                            plan.names(own),
+                            self.names(probe)
                         ),
                     )?;
                     plan.explain(f, depth + 1)?;
@@ -2195,6 +2405,14 @@ impl ProductPlan {
             }
         }
         Ok(())
+    }
+
+    fn names(&self, indices: &[usize]) -> String {
+        indices
+            .iter()
+            .map(|&i| self.name(i))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Attribute `i` of the product, or of the rows around it after its own.
@@ -2208,11 +2426,7 @@ impl ProductPlan {
 
     /// The tests, joined by `AND`, with each subquery numbered and added to
     /// `subqueries`.
-    fn tests<'p>(
-        &'p self,
-        filters: &'p [Filter],
-        subqueries: &mut Vec<(bool, &'p ProductPlan, &'p Semi)>,
-    ) -> String {
+    fn tests<'p>(&'p self, filters: &'p [Filter], subqueries: &mut Vec<Subquery<'p>>) -> String {
         let mut tests = Vec::new();
         for filter in filters {
             tests.push(match filter {
@@ -2229,8 +2443,9 @@ impl ProductPlan {
                     negated,
                     plan,
                     semi,
+                    guard,
                 } => {
-                    subqueries.push((*negated, plan, semi));
+                    subqueries.push((*negated, plan, semi, guard));
                     let not = if *negated { "NOT " } else { "" };
                     format!("{not}EXISTS (subquery {})", subqueries.len())
                 }
@@ -3359,41 +3574,51 @@ mod tests {
             let per_row = Database::open(&store)
                 .unwrap()
                 .with_join(JoinMethod::Product);
+            let (by_key, not_by_key) = match order {
+                KeyOrder::Sorted => ("semi-join by merge", "anti-join by merge"),
+                KeyOrder::Hashed => ("semi-join by lookup", "anti-join by lookup"),
+            };
             let queries = [
-                // A lookup: the equality names the subquery's key.
+                // key = key: a lookup, or a merge when both are in key order.
                 (
                     "SELECT c.key FROM computers c WHERE EXISTS \
-                  (SELECT * FROM consoles k WHERE k.key = c.key)",
-                    "semi-join by lookup",
+                     (SELECT * FROM consoles k WHERE k.key = c.key)",
+                    by_key,
                 ),
                 (
                     "SELECT c.key FROM computers c WHERE NOT EXISTS \
-                  (SELECT * FROM consoles k WHERE k.key = c.key AND k.year = 1990)",
-                    "anti-join by lookup",
+                     (SELECT * FROM consoles k WHERE k.key = c.key AND k.year = 1990)",
+                    not_by_key,
                 ),
                 // A hash: the equality names something else.
                 (
                     "SELECT c.key FROM computers c WHERE EXISTS \
-                  (SELECT * FROM consoles k WHERE k.maker = c.maker)",
+                     (SELECT * FROM consoles k WHERE k.maker = c.maker)",
                     "hash semi-join",
                 ),
+                // Division: the middle subquery's own subquery names c.maker.
                 (
                     "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS \
-                  (SELECT * FROM wanted w WHERE NOT EXISTS \
-                  (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))",
-                    "hash anti-join",
+                     (SELECT * FROM wanted w WHERE NOT EXISTS \
+                     (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))",
+                    "run once for each value of c.maker",
                 ),
                 // Not correlated at all: one run, then the same answer.
                 (
                     "SELECT key FROM computers WHERE EXISTS \
-                  (SELECT * FROM consoles WHERE year = 1983)",
-                    "hash semi-join",
+                     (SELECT * FROM consoles WHERE year = 1983)",
+                    "names no row around it: run once)",
                 ),
-                // A test on the row around it other than an equality: per row.
+                // A test of the row around it alone moves out.
                 (
                     "SELECT c.key FROM computers c WHERE EXISTS \
-                  (SELECT * FROM consoles k WHERE c.year = 1983)",
-                    "run once per row",
+                     (SELECT * FROM consoles k WHERE k.maker = c.maker AND c.year = 1983)",
+                    "run once, only for rows with c.year = 1983",
+                ),
+                (
+                    "SELECT c.key FROM computers c WHERE NOT EXISTS \
+                     (SELECT * FROM consoles k WHERE c.year = 1983)",
+                    "only for rows with c.year = 1983",
                 ),
             ];
             for (text, method) in queries {

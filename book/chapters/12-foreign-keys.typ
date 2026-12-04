@@ -104,13 +104,37 @@ error: computers.maker references makers, which has no key 'acorn'
 The two sides don't cost the same.
 
 - *A row that names a maker* costs one `get`: the maker, by its key.
-- *A maker that goes* costs two scans. One reads the catalog, to find every table with a foreign key to
-  `makers`. The other reads each of those tables, for a row whose `maker` is the one going. `maker`
-  isn't a key, and yabiir-sql's tables have no secondary indices yet, so that's every row of
-  `computers` for each maker deleted. @ch-secondary's index on `maker` would make it one lookup.
+- *A maker that goes* costs a scan of the catalog, to find every table with a foreign key to
+  `makers`, and then a search of each of those tables for a row whose `maker` is the one going.
 
 The catalog has to be read during the statement, not once when the program starts. A table created a
 second ago may already have rows that name `commodore`.
+
+`maker` isn't a key, so searching `computers` for it means reading every computer, once per maker
+deleted. That's what @ch-secondary's indices are for, and a foreign key gets one. Each computer has
+an entry whose key is `(computers, maker, its maker, its key)`, written in the same batch as the row,
+the way @ch-secondary keeps an index with its table. The entry has no value: its key says it all. The
+entries of one table sit under `-1 -` its id, so a scan of the table's rows never meets them.
+
+In a sorted store, the entries for `commodore` are next to each other, and the check reads at most
+one of them: the first entry with that prefix, if there is one. A hashed store has no ranges, so there
+the check still reads every computer. In a sorted store, deleting each of 100 makers that no computer
+names, as `computers` grows:#footnote[The program is #repo("book/code/ch12/src/bin/delete-cost.rs").
+`Database::without_reference_index()` checks by reading every row. The times are medians of 100
+deletes, from one run.]
+
+#output(title: "$ delete-cost DIR")[```
+      n     index µs      scan µs
+   1000         15.7        752.9
+  10000         18.7       7700.8
+ 100000         22.5            -
+```]
+
+With the index, a delete costs about the same at every size. Reading every computer grows with
+them, and at 100,000 computers it isn't run.
+
+The index is written by every insert, and an insert is the common case. Each entry adds 44 bytes to
+the log, which the next section's numbers include.
 
 == Two writers
 
@@ -145,20 +169,20 @@ run to run; the zeros don't. `Database::with_hold(Hold::Exists)` turns the touch
 
 #output(title: "$ reference-race DIR")[```
 hold     rounds  insert   delete   both  dangling
-exists     1000       18      566    416       416
-touch      1000      395      605      0         0
+exists     1000       30      910     60        60
+touch      1000       68      932      0         0
 
 hold     inserts  bytes/insert
-exists     1000           62.0
-touch      1000           99.0
+exists     1000          106.0
+touch      1000          143.0
 ```]
 
 `insert` and `delete` count the rounds where only that statement went through, and `both` the rounds
-where neither was refused. With `Exists`, 416 of a thousand rounds ended with both, and left a computer
+where neither was refused. With `Exists`, 60 of a thousand rounds ended with both, and left a computer
 naming a maker that was gone: `dangling` is `SELECT maker FROM computers EXCEPT SELECT key FROM
 makers`, counted at the end. With the touch, every round refused one of the two.
 
-The touch isn't free. Each insert writes the maker's row again: 37 bytes more in the log, on top of 62,
+The touch isn't free. Each insert writes the maker's row again: 37 bytes more in the log, on top of 106,
 and all of them garbage for the next merge. And two inserts that name the same maker now conflict, and one
 of them retries, even though neither changes the maker. With many writers adding computers by
 `commodore`, `commodore`'s row is the one everyone writes.
@@ -174,12 +198,13 @@ it.
   [Without `NULL`, there's no exception: every row names a row that exists.],
   [Checking that the referenced row exists isn't enough with concurrent writers. The insert also
    rewrites the referenced row, so a delete that checked before it fails.],
-  [Measured: over 1,000 rounds of an insert racing a delete, 416 left a dangling row with an existence
+  [A foreign key has an index, so a delete checks one range instead of every row. Measured: about
+   20 µs per delete from 1,000 to 100,000 rows, against 7.7 ms by scan at 10,000.],
+  [Measured: over 1,000 rounds of an insert racing a delete, 60 left a dangling row with an existence
    check, and none with the touch, at 37 more bytes per insert.],
 )
 
 #todo(
-  [An index on the foreign key, so the check of a delete is a lookup and not a scan.],
   [`ON DELETE CASCADE`, or say why the book leaves it out.],
   [A table whose foreign key references itself.],
   [Measure the touch's conflicts: many writers inserting rows that name the same maker.],

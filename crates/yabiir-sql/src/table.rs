@@ -1255,6 +1255,8 @@ pub struct Held {
     hold: Hold,
     /// The stored key, and the attribute, table and key that name it.
     rows: std::collections::BTreeMap<Vec<u8>, (String, String, String)>,
+    /// Other writes that go in the same batch: index entries.
+    writes: Vec<Op>,
 }
 
 impl Default for Held {
@@ -1268,7 +1270,14 @@ impl Held {
         Held {
             hold,
             rows: Default::default(),
+            writes: Vec::new(),
         }
+    }
+
+    /// Write `op` in the same batch as the row.
+    pub fn write(&mut self, op: Op) {
+        self.writes
+            .push(op);
     }
 
     /// The row stored at `stored`, which `attribute` names by `key` in
@@ -1308,6 +1317,11 @@ impl Held {
                 }),
             }
         }
+        ops.extend(
+            self.writes
+                .iter()
+                .cloned(),
+        );
         Ok(ops)
     }
 }

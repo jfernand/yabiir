@@ -204,7 +204,11 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   scan the catalog and every referencing table; all checks go in the statement's batch. The insert
   *touches* the referenced row (rewrites it under a version check), because an `Exists` check loses a
   race to a delete: measured in `book/code/ch12/` (416 of 1,000 rounds dangling with `Exists`, 0 with
-  the touch, 37 bytes more per insert). No cascade, no self-reference, no index on the foreign key.
+  the touch, 37 bytes more per insert). No cascade, no self-reference.
+  Later (2026-12-04): each foreign key has an index, entries `(-1 - table id, attribute, value, key)`
+  written in the row's batch. In a sorted store a delete checks the first entry of one range (about
+  20 µs from 1,000 to 100,000 rows, against 7.7 ms by scan at 10,000); a hashed store still scans.
+  44 bytes more per insert.
 
 ### 8. ÷ — Division
 

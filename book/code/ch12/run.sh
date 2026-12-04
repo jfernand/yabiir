@@ -1,7 +1,8 @@
 #!/bin/sh
 # Creates a table with a foreign key through `sql`, and runs this chapter's statements: rows that
 # name a maker that isn't there, deletes and updates of a maker that's still named, the join of
-# Chapter 11 with nothing left out, and the race between an insert and a delete.
+# Chapter 11 with nothing left out, the race between an insert and a delete, and what a delete
+# of a maker costs with the index of computers.maker and without it.
 # Usage (from the repository root): book/code/ch12/run.sh <empty-scratch-dir>
 set -e
 D="$1/store"
@@ -36,3 +37,5 @@ q "SELECT computers.key, makers.since FROM computers, makers WHERE computers.mak
 q "DELETE FROM computers WHERE key = 'atari-800'"
 q "DELETE FROM makers WHERE key = 'atari'"
 echo "\$ reference-race DIR"; $B/reference-race "$1/race"
+echo
+echo "\$ delete-cost DIR"; $B/delete-cost "$1/delete-cost"

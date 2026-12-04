@@ -42,6 +42,7 @@ use std::fmt;
 
 use yabiir::{Bitcask, Cond, Engine, KeyOrder, Op};
 
+use crate::key::{encode_key, prefix_range};
 use crate::parse::{ParseError, Parser, Token, tokenize};
 use crate::table::{
     self, Cmp, Condition, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Guard, Held, Hold,
@@ -537,6 +538,9 @@ pub struct Database<'a> {
     join: Option<JoinMethod>,
     /// How a write checks the rows its foreign keys name.
     hold: Hold,
+    /// Whether a row that goes is checked against the index of each
+    /// foreign key that could name it, or against every row.
+    use_index: bool,
 }
 
 /// How a product with an equality between its two tables is computed.
@@ -660,6 +664,7 @@ impl<'a> Database<'a> {
             store,
             join: None,
             hold: Hold::Touch,
+            use_index: true,
         };
         let tables = catalog_table();
         let counter = db.counter_key();
@@ -791,6 +796,16 @@ impl<'a> Database<'a> {
     #[doc(hidden)]
     pub fn with_hold(self, hold: Hold) -> Self {
         Database { hold, ..self }
+    }
+
+    /// The same tables, with a row that goes checked against every row of
+    /// each table that could name it, and not against the index.
+    #[doc(hidden)]
+    pub fn without_reference_index(self) -> Self {
+        Database {
+            use_index: false,
+            ..self
+        }
     }
 
     /// Record a new table. One batch checks that the name is free and that
@@ -1999,6 +2014,24 @@ struct Constraints<'d, 'a> {
     targets: Vec<(usize, Table)>,
 }
 
+/// The prefix of the index entries of table `id`. Rows are under `id`,
+/// which is never negative, so the two never share a key.
+fn index_id(id: i64) -> i64 {
+    -1 - id
+}
+
+/// The stored key of the index entry that says the row with key `key` of
+/// table `table` has `value` in its foreign key `attribute`. The entry has no
+/// value: its key is all it says.
+fn reference_entry(table: i64, attribute: usize, value: &str, key: &str) -> Vec<u8> {
+    encode_key(&[
+        Datum::Integer(index_id(table)),
+        Datum::Integer(attribute as i64),
+        Datum::Text(value.into()),
+        Datum::Text(key.into()),
+    ])
+}
+
 impl Guard for Constraints<'_, '_> {
     fn held(&self) -> Held {
         Held::new(
@@ -2017,6 +2050,32 @@ impl Guard for Constraints<'_, '_> {
             Datum::Text(t) => t.clone(),
             Datum::Integer(_) => unreachable!("keys and foreign keys are text"),
         };
+        // The index of each foreign key: one entry per row, removed and
+        // added with it.
+        for (i, _) in &self.targets {
+            let entry = |row: &[Datum]| {
+                reference_entry(
+                    self.table
+                        .id,
+                    *i,
+                    &text(row, *i),
+                    &text(row, 0),
+                )
+            };
+            let (gone, added) = (old.map(entry), new.map(entry));
+            if gone == added {
+                continue;
+            }
+            if let Some(key) = gone {
+                held.write(Op::Delete { key });
+            }
+            if let Some(key) = added {
+                held.write(Op::Put {
+                    key,
+                    value: Vec::new(),
+                });
+            }
+        }
         // Each foreign key the write sets has to name a row. One it leaves
         // as it was already does.
         if let Some(new) = new {
@@ -2071,21 +2130,47 @@ impl Guard for Constraints<'_, '_> {
                 .columns[i]
                 .0
                 .clone();
-            let condition = Condition {
-                field: attribute.clone(),
-                test: Test::Equals(Datum::Text(key.clone())),
-            };
-            let plan = table::plan_where(Some(&condition), &other.schema, order)?;
-            let found = table::execute_in(
-                &plan,
-                &other.schema,
-                self.db
-                    .extent(&other),
-            )?;
-            if !found
+            let named = if self
+                .db
+                .use_index
+                && order == KeyOrder::Sorted
+            {
+                // The entries of the index for this value: a range.
+                let prefix = encode_key(&[
+                    Datum::Integer(index_id(other.id)),
+                    Datum::Integer(i as i64),
+                    Datum::Text(key.clone()),
+                ]);
+                let (start, end) = prefix_range(&prefix);
+                !self
+                    .db
+                    .store
+                    .scan_page(
+                        start
+                            .as_ref()
+                            .map(Vec::as_slice),
+                        end.as_ref()
+                            .map(Vec::as_slice),
+                        yabiir::Direction::Forward,
+                        1,
+                    )?
+                    .is_empty()
+            } else {
+                let condition = Condition {
+                    field: attribute.clone(),
+                    test: Test::Equals(Datum::Text(key.clone())),
+                };
+                let plan = table::plan_where(Some(&condition), &other.schema, order)?;
+                !table::execute_in(
+                    &plan,
+                    &other.schema,
+                    self.db
+                        .extent(&other),
+                )?
                 .rows
                 .is_empty()
-            {
+            };
+            if named {
                 return Err(Error::StillReferenced {
                     table: self
                         .table
@@ -4034,6 +4119,76 @@ mod tests {
             // Deletes take the new comparisons too.
             run(&db, "DELETE FROM computers WHERE year < 1980").unwrap();
             assert!(rows(&db, "SELECT key FROM computers WHERE year < 1980").is_empty());
+        }
+    }
+
+    /// The index of a foreign key has one entry per row, whatever writes
+    /// the rows, and a delete of a referenced row is refused with the index
+    /// exactly when it is without it.
+    #[test]
+    fn the_index_of_a_foreign_key_follows_its_rows() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            makers(&db);
+            let computers = db
+                .table("computers")
+                .unwrap();
+            let entries = || {
+                let prefix = encode_key(&[Datum::Integer(index_id(computers.id))]);
+                let mut out: Vec<String> = store
+                    .list_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|k| k.starts_with(&prefix))
+                    .map(|k| {
+                        let parts = crate::key::decode_key(&k).unwrap();
+                        format!("{}|{}", parts[2], parts[3])
+                    })
+                    .collect();
+                out.sort();
+                out
+            };
+            let named = || {
+                let mut out = rows(&db, "SELECT maker, key FROM computers");
+                out.sort();
+                out
+            };
+            for text in [
+                "INSERT INTO computers VALUES ('pet', 'commodore', 1977)",
+                "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+                "UPDATE computers SET maker = 'acorn' WHERE key = 'pet'",
+                "UPDATE computers SET year = 1978 WHERE key = 'pet'",
+                "UPDATE computers SET key = 'bbc-micro' WHERE key = 'pet'",
+                "INSERT INTO computers VALUES ('mac', 'apple', 1984)",
+                "DELETE FROM computers WHERE key = 'apple-ii'",
+                "UPDATE computers SET maker = 'commodore' WHERE maker = 'apple'",
+            ] {
+                run(&db, text).unwrap();
+                assert_eq!(entries(), named(), "{order:?}, after {text}");
+            }
+            let indexed = Database::open(&store).unwrap();
+            let scanned = Database::open(&store)
+                .unwrap()
+                .without_reference_index();
+            run(&db, "INSERT INTO makers VALUES ('sinclair', 1961)").unwrap();
+            for maker in ["commodore", "acorn", "apple", "sinclair"] {
+                let text = format!("SELECT key FROM computers WHERE maker = '{maker}'");
+                let referenced = !rows(&db, &text).is_empty();
+                let delete = format!("DELETE FROM makers WHERE key = '{maker}'");
+                for db in [&scanned, &indexed] {
+                    let outcome = run(db, &delete);
+                    assert_eq!(
+                        matches!(outcome, Err(Error::StillReferenced { .. })),
+                        referenced,
+                        "{order:?}: {delete}"
+                    );
+                    if !referenced {
+                        run(db, &format!("INSERT INTO makers VALUES ('{maker}', 1)")).unwrap();
+                    }
+                }
+            }
         }
     }
 }

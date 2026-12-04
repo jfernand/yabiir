@@ -191,12 +191,14 @@ calculus has a word. `NOT` in front of a comparison turns into the opposite comp
 SQL has ∃ and no ∀. The division of @ch-division, the makers with a computer from every wanted year, is
 a ∀ in the calculus:
 
-$ { c."maker" : c in "computers" and forall w (w in "wanted" -> exists d (d in "computers" and d."maker" = c."maker" and d."year" = w."year")) } $
+$ { c."maker" : & c in "computers" and forall w (w in "wanted" -> \
+  & exists d (d in "computers" and d."maker" = c."maker" and d."year" = w."year")) } $
 
 Logic gives the way around it: $forall w (P -> Q)$ is $not exists w (P and not Q)$. "Every wanted year
 has a computer" is "no wanted year lacks one":
 
-$ { c."maker" : c in "computers" and not exists w (w in "wanted" and not exists d (d in "computers" and d."maker" = c."maker" and d."year" = w."year")) } $
+$ { c."maker" : & c in "computers" and not exists w (w in "wanted" and \
+  & not exists d (d in "computers" and d."maker" = c."maker" and d."year" = w."year")) } $
 
 That's @ch-division's double `NOT EXISTS`, word for word. Codd's reduction takes the other road from
 the same formula. Step 5 turns the ∀ into a division, and the result is `DIVIDE BY`. So one formula
@@ -278,8 +280,8 @@ That's the difference: the calculus states the answer, and the algebra computes 
 
 // chapter-status:begin
 // stage: research-done
-// revision: 4
-// body: e51e93c9cfa6
+// revision: 5
+// body: 48d5635b3309
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r1 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

@@ -84,8 +84,10 @@ rows visited: 14
 The consoles are read once, before the computers. Then a cursor moves through them as the computers
 go by, and a computer is kept when the cursor stops on its key. That's 14 records, two more than the
 lookup, because the merge reads every console and the lookups found only one. With more consoles
-that match, the merge reads no more and saves a probe of the keydir per computer. The planner has
-@ch-join's fixed rule and no table sizes, so it can't tell which case it's in.
+that match, the merge reads no more and saves a probe of the keydir per computer. The planner weighs
+them as @ch-join's does, from the row counts the keydir gives: three consoles read against eleven
+`get`s, each counted as two records. With a handful of computers and thousands of consoles, it takes
+the lookup.
 
 == By hash
 
@@ -234,7 +236,6 @@ That's a semi-join: the `EXISTS` subquery, run as a join that keeps one side.
 )
 
 #todo(
-  [Choose between lookup and merge from the sizes of the tables, as @ch-join's todo says for joins.],
   [Run a correlated subquery once for all its values, grouped, instead of once per value: for division,
    that's `DIVIDE BY`.],
 )

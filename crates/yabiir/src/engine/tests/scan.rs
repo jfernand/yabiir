@@ -258,3 +258,42 @@ fn scan_page_needs_a_sorted_keydir_and_honours_a_zero_limit() {
         .is_empty()
     );
 }
+
+type Bounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
+#[test]
+fn count_agrees_with_scan_in_either_order() {
+    let dir = TempDir::new();
+    let sorted = Engine::open(&*dir, sorted_options()).unwrap();
+    computers(&sorted);
+    sorted
+        .delete(b"c64", now_unix())
+        .unwrap();
+    let bounds: [Bounds; 5] = [
+        (Bound::Unbounded, Bound::Unbounded),
+        (Bound::Included(b"b"), Bound::Excluded(b"j")),
+        (Bound::Excluded(b"apple-ii"), Bound::Included(b"ibm-pc")),
+        (Bound::Included(b"c"), Bound::Excluded(b"d")),
+        (Bound::Included(b"zz"), Bound::Unbounded),
+    ];
+    let expected: Vec<usize> = bounds
+        .iter()
+        .map(|&(start, end)| {
+            let n = sorted
+                .scan(start, end)
+                .unwrap()
+                .len();
+            assert_eq!(sorted.count(start, end), n);
+            n
+        })
+        .collect();
+    assert_eq!(expected, [4, 2, 2, 0, 0]);
+    drop(sorted);
+    let hashed = open(&dir);
+    for (&(start, end), n) in bounds
+        .iter()
+        .zip(expected)
+    {
+        assert_eq!(hashed.count(start, end), n);
+    }
+}

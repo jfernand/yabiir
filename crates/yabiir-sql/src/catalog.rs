@@ -947,9 +947,62 @@ impl<'a> Database<'a> {
             Some(JoinMethod::Product) => Ok(Join::Nested),
             Some(JoinMethod::Merge) => Ok(merge),
             Some(JoinMethod::Lookup) => lookup.ok_or(Error::NoLookup),
-            None if sorted && a_is_key && b_is_key => Ok(merge),
-            None => Ok(lookup.unwrap_or(merge)),
+            None if !sorted => Ok(lookup.unwrap_or(merge)),
+            None => {
+                // In a sorted store, the cheaper by records read: a lookup
+                // reads its outer table and does a get per row; a merge reads
+                // both tables, and sorting a side not in key order costs
+                // about one more record per row. A tie goes to the lookup.
+                let n = [self.rows(&leaves[0]), self.rows(&leaves[1])];
+                let lookups = [b_is_key, a_is_key]
+                    .iter()
+                    .zip([1, 0])
+                    .filter(|(is_key, _)| **is_key)
+                    .map(|(_, inner)| {
+                        let outer = n[1 - inner] as f64;
+                        (outer + GET_COST * outer, inner)
+                    })
+                    .min_by(|x, y| {
+                        x.0.total_cmp(&y.0)
+                    });
+                let merge_cost = n
+                    .iter()
+                    .zip([a_is_key, b_is_key])
+                    .map(|(&rows, is_key)| {
+                        let rows = rows as f64;
+                        if is_key { rows } else { 2.0 * rows }
+                    })
+                    .sum::<f64>();
+                Ok(match lookups {
+                    Some((cost, inner)) if cost <= merge_cost => Join::Lookup {
+                        inner,
+                        outer_attribute: if inner == 1 { a } else { b },
+                    },
+                    _ => merge,
+                })
+            }
         }
+    }
+
+    /// How many rows `leaf` gives: one for a `get`, else every row of its
+    /// table, counted in the keydir without reading a record.
+    fn rows(&self, leaf: &Leaf) -> usize {
+        if let Plan::Get(_) = leaf.plan {
+            return 1;
+        }
+        let prefix = encode_key(&[Datum::Integer(
+            leaf.table
+                .id,
+        )]);
+        let (start, end) = prefix_range(&prefix);
+        self.store
+            .count(
+                start
+                    .as_ref()
+                    .map(Vec::as_slice),
+                end.as_ref()
+                    .map(Vec::as_slice),
+            )
     }
 
     fn full_scan(&self) -> &'static str {
@@ -1025,12 +1078,14 @@ impl<'a> Database<'a> {
             });
         }
         // Rows come out in key order: a merge semi-join can follow them.
-        let ordered = leaves.len() == 1
+        // With how many, so it can be weighed against a lookup.
+        let ordered = (leaves.len() == 1
             && in_key_order(&leaves[0].plan)
             && self
                 .store
                 .key_order()
-                == KeyOrder::Sorted;
+                == KeyOrder::Sorted)
+            .then(|| self.rows(&leaves[0]));
         let mut filters = Vec::new();
         for predicate in &product.conditions {
             filters.push(self.filter(predicate, &columns, outer, ordered)?);
@@ -1083,7 +1138,7 @@ impl<'a> Database<'a> {
         predicate: &Predicate,
         columns: &[(String, Domain)],
         outer: &[(String, Domain)],
-        ordered: bool,
+        ordered: Option<usize>,
     ) -> Result<Filter, Error> {
         let env: Vec<(String, Domain)> = columns
             .iter()
@@ -1105,16 +1160,14 @@ impl<'a> Database<'a> {
                 for alternative in alternatives {
                     let mut all = Vec::new();
                     for p in alternative {
-                        all.push(self.filter(p, columns, outer, false)?);
+                        all.push(self.filter(p, columns, outer, None)?);
                     }
                     out.push(all);
                 }
                 return Ok(Filter::Or(out));
             }
             Predicate::Not(p) => {
-                return Ok(Filter::Not(Box::new(
-                    self.filter(p, columns, outer, false)?,
-                )));
+                return Ok(Filter::Not(Box::new(self.filter(p, columns, outer, None)?)));
             }
         };
         let index = find(&c.field)?;
@@ -1297,7 +1350,9 @@ impl<'a> Database<'a> {
     /// around it come in key order too, the two are merged. Otherwise it runs
     /// once into a hash set. A subquery that needs the row around it any other
     /// way runs once for each value of the attributes it names.
-    fn exists(&self, negated: bool, mut plan: ProductPlan, ordered: bool) -> Filter {
+    /// `ordered` is how many rows the query around the subquery has, when
+    /// they come out in key order.
+    fn exists(&self, negated: bool, mut plan: ProductPlan, ordered: Option<usize>) -> Filter {
         if self.join == Some(JoinMethod::Product) {
             return Filter::Exists {
                 negated,
@@ -1357,7 +1412,12 @@ impl<'a> Database<'a> {
             && !nested
         {
             plan.filters = rest;
-            let merge = ordered && probe[0] == 0;
+            // A merge reads every row of the subquery's table once; a lookup
+            // does a get for each row around it.
+            let merge = probe[0] == 0
+                && ordered.is_some_and(|outer| {
+                    self.rows(&plan.leaves[0]) as f64 <= GET_COST * outer as f64
+                });
             match self.join {
                 Some(JoinMethod::Lookup) => Semi::Lookup { probe: probe[0] },
                 _ if merge => Semi::Merge,
@@ -2013,6 +2073,11 @@ struct Constraints<'d, 'a> {
     /// Each foreign key of the table, and the table it references.
     targets: Vec<(usize, Table)>,
 }
+
+/// What a `get` costs the planner, in records read by a scan: a probe of
+/// the keydir and a read from anywhere in the log, against the next record
+/// of a range.
+const GET_COST: f64 = 2.0;
 
 /// The prefix of the index entries of table `id`. Rows are under `id`,
 /// which is never negative, so the two never share a key.
@@ -3603,17 +3668,34 @@ mod tests {
                 }
             }
             assert!(
-                to_key.starts_with("Join computers.maker = consoles.key (lookup)"),
-                "{to_key}"
-            );
-            assert!(
-                to_key.contains("Get computers.maker (get: one lookup per row)"),
-                "{to_key}"
-            );
-            assert!(
                 no_key.contains("(merge)\n  Sort by computers.maker"),
                 "{no_key}"
             );
+            if order == KeyOrder::Hashed {
+                assert!(
+                    to_key.starts_with("Join computers.maker = consoles.key (lookup)"),
+                    "{to_key}"
+                );
+            }
+            // With many more consoles than computers, a get per computer
+            // reads less than all the consoles, in either order.
+            for i in 0..20 {
+                run(
+                    &db,
+                    &format!("INSERT INTO consoles VALUES ('k{i:02}', 'nobody', 1990)"),
+                )
+                .unwrap();
+            }
+            for text in [
+                "SELECT * FROM computers, consoles WHERE computers.key = consoles.key",
+                "SELECT * FROM computers, consoles WHERE computers.maker = consoles.key",
+            ] {
+                let plan = plan_of(&db, text);
+                assert!(
+                    plan.contains("(lookup)") && plan.contains("Get computers."),
+                    "{order:?}: {plan}"
+                );
+            }
             // A test against a literal goes below the product, into its table.
             assert!(
                 literal.starts_with("Product")
@@ -3627,7 +3709,9 @@ mod tests {
     fn a_lookup_reads_one_table_and_the_matches() {
         let dir = TempDir::new();
         let store = open(&dir, KeyOrder::Sorted);
-        let db = Database::open(&store).unwrap();
+        let db = Database::open(&store)
+            .unwrap()
+            .with_join(JoinMethod::Lookup);
         fill(&db);
         let Outcome::Rows(found) = run(
             &db,

@@ -125,16 +125,42 @@ error: a lookup join needs the key of one table: neither attribute is a key
 
 == Choosing one
 
-The planner picks by what the equality names:
+What the equality names decides which methods are possible. A lookup needs a key on the inner side.
+A merge always works, but sorts a side that isn't a key in a sorted store. In a hashed store every
+scan is a fold over the whole store, so a lookup, which folds once, is always the cheaper, and the
+planner takes it whenever there's a key, and merges otherwise.
 
-#table(
-  columns: (auto, auto, 1fr),
-  [Equality], [Store], [Method],
-  [key = key], [sorted], [Merge, with no sort.],
-  [key = key], [hashed], [Lookup.],
-  [attribute = key], [either], [Lookup, the key's table inside.],
-  [attribute = attribute], [either], [Merge, both sides sorted.],
-)
+In a sorted store it weighs the two by the records each would read. A lookup reads its outer table,
+and does a `get` for each row, counted as two records: a probe of the keydir and a read from
+anywhere in the log, against the next record of a range. A merge reads both tables, and a side that
+isn't in key order costs one more record per row for its sort. A tie goes to the lookup. For key =
+key the lookup can go either way, and the smaller table goes outside.
+
+Both need the size of each table. A disk-based database keeps statistics for that, gathered now and
+then, and so out of date by the time they're used. A Bitcask has every key in memory, so the planner
+counts them: `Engine::count` walks the table's range of the keydir, and reads no record. The count is
+exact, not an estimate.
+
+With four computers and three consoles, the equality of keys is a merge: 7 records against
+$3 + 2 dot 3 = 9$. Ten more consoles make it $4 + 13 = 17$ against $4 + 2 dot 4 = 12$, and the planner
+turns to the lookup:
+
+#output(title: "$ sql DIR \"SELECT computers.key, consoles.year FROM computers, consoles WHERE computers.key = consoles.key\" --sorted", size: 6.8pt)[```
+plan:
+  Project computers.key, consoles.year
+    Join computers.key = consoles.key (lookup)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+      From consoles (table 2)
+        Get computers.key (get: one lookup per row)
+ computers.key | consoles.year
+---------------+---------------
+ c64           | 1990
+(1 row)
+rows visited: 5
+```]
+
+It reads 5: the four computers and the one console that matched, where the merge would read 17.
 
 `--join` overrides the choice, so the same foreign-key join can be run all three ways in a sorted
 store:
@@ -147,9 +173,11 @@ store:
   [product], [20], [Four computers, and all four makers once per computer.],
 )
 
-The rules are fixed, not costed: the planner doesn't know how big the tables are, so it can't tell
-when a merge of two small tables would beat `n` lookups into a big one. System R's optimizer
-estimated both and chose the cheaper @selinger1979.
+That's System R's way: estimate what each method costs and choose the cheaper @selinger1979. Its
+estimates came from statistics, and counted pages read as well as rows. yabiir-sql's count rows,
+with fixed weights for a `get` and a sort, and they're rough: in the measurements below, a merge that
+sorts is a little faster than the lookup the planner would pick. The planner also ignores a test that
+goes below the join, and counts the whole table even when one row will pass.
 
 == Tests below the join
 
@@ -207,16 +235,16 @@ run to run.]
 #output(title: "$ join-cost DIR")[```
 SELECT a.key, b.v FROM a, b WHERE a.ref = b.key
 store        n method         read        ms
-hashed    1000 lookup         3004       5.2
-hashed    1000 merge          4008       4.2
-hashed    1000 product     2006004    2110.7
-hashed   10000 lookup        30004      43.9
-hashed   10000 merge         40008      58.4
-sorted    1000 lookup         2000       4.0
-sorted    1000 merge          2000       3.3
-sorted    1000 product     1001000    1509.4
-sorted   10000 lookup        20000      30.2
-sorted   10000 merge         20000      32.0
+hashed    1000 lookup         3004       2.4
+hashed    1000 merge          4008       3.1
+hashed    1000 product     2006004    1328.3
+hashed   10000 lookup        30004      27.1
+hashed   10000 merge         40008      36.0
+sorted    1000 lookup         2000       1.8
+sorted    1000 merge          2000       1.6
+sorted    1000 product     1001000     786.1
+sorted   10000 lookup        20000      20.9
+sorted   10000 merge         20000      17.0
 ```]
 
 The product isn't run at 10,000 rows: at `n + n²` records it would read a hundred million. Lookup and
@@ -228,7 +256,7 @@ store, every scan is a fold over the whole store, `2n + 4` records. The lookup f
 merge twice, so the merge reads more, and sorts both sides as well.
 
 Compared with the product, at 1,000 rows each, the lookup reads 2,000 records instead of a million,
-and takes milliseconds instead of a second and a half.
+and takes milliseconds instead of most of a second.
 
 That's a join: σ over ×, computed without building ×.
 
@@ -240,6 +268,8 @@ That's a join: σ over ×, computed without building ×.
    order for free when they're keys; otherwise each side is sorted first.],
   [An equi-join drops a row whose foreign key matches nothing, and nothing yet stops such a row from
    being written.],
+  [In a sorted store the planner picks the method that reads fewer records, from row counts the
+   keydir gives exactly, without reading a record.],
   [A test on one table moves below the product, into that table's leaf.],
   [Measured: at 1,000 rows on each side, about 2,000 records read against a million for the
    product, and the joins grow linearly.],
@@ -248,6 +278,5 @@ That's a join: σ over ×, computed without building ×.
 #todo(
   [A hash join, which needs no key and no order.],
   [Joins of three or more tables, and choosing their order.],
-  [Cost-based choice between lookup and merge, from the sizes of the tables.],
   [More than one test pushed into a table, which needs a leaf to take more than one condition.],
 )

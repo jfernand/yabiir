@@ -50,9 +50,9 @@ plan:
         Get computers.maker (get: one lookup per row)
  computers.key | makers.since
 ---------------+--------------
- apple-ii      | 1976
  atari-800     | 1972
  c64           | 1954
+ apple-ii      | 1976
 (3 rows)
 rows visited: 19
 
@@ -194,16 +194,60 @@ plan:
 (4 rows)
 rows visited: 8
 
+$ sql DIR "INSERT INTO consoles VALUES ('console-0', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-1', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-2', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-3', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-4', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-5', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-6', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-7', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-8', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "INSERT INTO consoles VALUES ('console-9', 'nobody', 1990)"
+inserted 1 row
+
+$ sql DIR "SELECT computers.key, consoles.year FROM computers, consoles WHERE computers.key = consoles.key" --sorted
+plan:
+  Project computers.key, consoles.year
+    Join computers.key = consoles.key (lookup)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+      From consoles (table 2)
+        Get computers.key (get: one lookup per row)
+ computers.key | consoles.year
+---------------+---------------
+ c64           | 1990
+(1 row)
+rows visited: 5
+
 $ join-cost DIR
 SELECT a.key, b.v FROM a, b WHERE a.ref = b.key
 store        n method         read        ms
-hashed    1000 lookup         3004       5.2
-hashed    1000 merge          4008       4.2
-hashed    1000 product     2006004    2110.7
-hashed   10000 lookup        30004      43.9
-hashed   10000 merge         40008      58.4
-sorted    1000 lookup         2000       4.0
-sorted    1000 merge          2000       3.3
-sorted    1000 product     1001000    1509.4
-sorted   10000 lookup        20000      30.2
-sorted   10000 merge         20000      32.0
+hashed    1000 lookup         3004       2.4
+hashed    1000 merge          4008       3.1
+hashed    1000 product     2006004    1328.3
+hashed   10000 lookup        30004      27.1
+hashed   10000 merge         40008      36.0
+sorted    1000 lookup         2000       1.8
+sorted    1000 merge          2000       1.6
+sorted    1000 product     1001000     786.1
+sorted   10000 lookup        20000      20.9
+sorted   10000 merge         20000      17.0

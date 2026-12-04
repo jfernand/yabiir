@@ -209,6 +209,10 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   written in the row's batch. In a sorted store a delete checks the first entry of one range (about
   20 µs from 1,000 to 100,000 rows, against 7.7 ms by scan at 10,000); a hashed store still scans.
   44 bytes more per insert.
+  Later (2026-12-04): in a sorted store the planner chooses lookup or merge, for joins and
+  semi-joins, by records read, from exact row counts (`Engine::count`, a walk of the keydir that
+  reads no record). A `get` counts as 2 records, a sort as 1 per row. No plan in the book changes;
+  Chapter 11 shows a join turning to a lookup when ten consoles are added (5 records against 17).
 
 ### 8. ÷ — Division
 

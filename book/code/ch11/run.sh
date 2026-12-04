@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fills three tables through `sql` and runs this chapter's joins: a lookup by key, a merge of two
 # ordered scans, a sort-merge, the method forced by --join, a maker that isn't there, a test
-# moved below the product, and the costs.
+# moved below the product, the same join with more consoles, and the costs.
 # Usage (from the repository root): book/code/ch11/run.sh <empty-scratch-dir>
 set -e
 D="$1/store"
@@ -35,4 +35,6 @@ q "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.m
 A="SELECT first.key, second.key FROM computers first, computers second WHERE first.maker = 'atari'"
 q "$A" --sorted --join=product
 q "$A" --sorted
+for i in 0 1 2 3 4 5 6 7 8 9; do q "INSERT INTO consoles VALUES ('console-$i', 'nobody', 1990)"; done
+q "SELECT computers.key, consoles.year FROM computers, consoles WHERE computers.key = consoles.key" --sorted
 echo "\$ join-cost DIR"; $B/join-cost "$1/cost"

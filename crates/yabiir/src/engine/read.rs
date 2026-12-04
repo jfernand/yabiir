@@ -199,6 +199,20 @@ impl Engine {
             .collect()
     }
 
+    /// How many live keys lie between `start` and `end`, counted in the
+    /// keydir: no record is read. A sorted keydir walks the range; a hashed
+    /// one walks every key and tests it against the bounds.
+    pub fn count(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> usize {
+        self.keydir
+            .with_read(|keydir| match keydir.range(start, end) {
+                Some(range) => range.count(),
+                None => keydir
+                    .iter()
+                    .filter(|(key, _)| std::ops::RangeBounds::<[u8]>::contains(&(start, end), *key))
+                    .count(),
+            })
+    }
+
     /// One page of a scan: up to `limit` live keys between `start` and `end`,
     /// with their values and versions, in key order or, with
     /// [`Direction::Reverse`], in reverse key order. Needs a sorted keydir,

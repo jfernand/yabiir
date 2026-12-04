@@ -1,10 +1,12 @@
 //! Subqueries run once per row, against semi-joins and anti-joins. The data is
 //! that of Chapter 13's `division-cost`: `computers` built from n rows for
 //! n/4 makers, `wanted` holding 1980 and 1982. Two queries: division as a
-//! double NOT EXISTS (a hash anti-join inside), and the computers whose key
+//! double NOT EXISTS (run once per maker, with a hash anti-join inside), and the computers whose key
 //! is also in `consoles`, which holds every tenth computer's key (a lookup
-//! semi-join). For each n, in a sorted store, reports the records read and
-//! the time of one run. Per row runs only at the smaller n.
+//! semi-join, which the planner runs as a merge in a sorted store). For each
+//! n, in a sorted store, reports the records read and the time of one run:
+//! with every subquery run once per row (only at the smallest n), as a
+//! lookup, and as the planner chooses.
 //!
 //! usage: semi-cost <empty-dir>
 
@@ -47,9 +49,10 @@ fn measure(dir: &Path, n: usize) {
     run(&db, "INSERT INTO wanted VALUES ('a', 1980)");
     run(&db, "INSERT INTO wanted VALUES ('b', 1982)");
     let per_row = Database::open(&store).unwrap().with_join(JoinMethod::Product);
+    let lookup = Database::open(&store).unwrap().with_join(JoinMethod::Lookup);
     for (query, text) in [("division", DIVISION), ("by key", BY_KEY)] {
-        for (how, db) in [("per row", &per_row), ("semi-join", &db)] {
-            if how == "per row" && n > 400 {
+        for (how, db) in [("per row", &per_row), ("lookup", &lookup), ("planner", &db)] {
+            if (how == "per row" && n > 400) || (how == "lookup" && query == "division") {
                 continue;
             }
             let start = Instant::now();

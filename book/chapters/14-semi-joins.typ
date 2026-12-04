@@ -14,7 +14,7 @@ An `EXISTS` keeps a row of one table when it has a match in another, and never a
 attributes. That operator has a name: the _semi-join_, written ⋉. Its negation, which keeps the rows
 with no match, is the _anti-join_, ▷. Both are joins whose answer is a subset of one side.
 
-== By lookup
+== By lookup, and by merge
 
 The computers whose key is also a console's, with every subquery run once per row (the `--join=product`
 of @ch-join also turns semi-joins off):#footnote[The program is #repo("book/code/ch14/src/main.rs"),
@@ -42,7 +42,7 @@ rows visited: 44
 Eleven computers, and three consoles for each: 44. The subquery asks for the console whose key is
 `c.key`, and that's a `get`:
 
-#output(title: "$ sql DIR \"SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.key = c.key)\" --sorted", size: 6.8pt)[```
+#output(title: "$ sql DIR \"SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.key = c.key)\" --sorted --join=lookup", size: 6.8pt)[```
 plan:
   Project c.key
     Filter EXISTS (subquery 1)
@@ -61,6 +61,31 @@ rows visited: 12
 Eleven computers, and the one `get` that found something. It's @ch-join's lookup join, except that each
 computer is kept or dropped, never paired. A match is either there or it isn't, so there's nothing
 to stop early for: a `get` returns at most one row.
+
+In a sorted store, both tables come out of their scans in key order, and an equality of keys is a
+merge with no sort, as in @ch-join. Without `--join`, that's what the planner picks:
+
+#output(title: "$ sql DIR \"SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.key = c.key)\" --sorted", size: 6.8pt)[```
+plan:
+  Project c.key
+    Filter EXISTS (subquery 1)
+      From computers AS c (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1 (semi-join by merge on k.key = c.key: both in key order)
+        From consoles AS k (table 3)
+          FullScan (scan: the table's keys)
+ c.key
+-------
+ c64
+(1 row)
+rows visited: 14
+```]
+
+The consoles are read once, before the computers. Then a cursor moves through them as the computers
+go by, and a computer is kept when the cursor stops on its key. That's 14 records, two more than the
+lookup, because the merge reads every console and the lookups found only one. With more consoles
+that match, the merge reads no more and saves a probe of the keydir per computer. The planner has
+@ch-join's fixed rule and no table sizes, so it can't tell which case it's in.
 
 == By hash
 
@@ -100,7 +125,13 @@ look rows up in.
 == Division again
 
 In the double `NOT EXISTS`, the innermost subquery names `c.maker` and `w.year`, both in equalities. It
-runs once into a set of `(maker, year)` pairs:
+runs once into a set of `(maker, year)` pairs. The middle subquery is different. Its only test is the
+inner `NOT EXISTS`, and that one names `c.maker`, so the middle's answer depends on the computer
+around it. The planner finds that out by looking through the subquery for every attribute of the
+rows around it that it names, at any depth.
+
+So it can't run the middle once. It can run it once per `c.maker`: two computers by the same maker
+get the same answer, and the plan remembers it:
 
 #output(title: "$ sql DIR \"SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE NOT EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))\" --sorted", size: 6.2pt)[```
 plan:
@@ -109,7 +140,7 @@ plan:
       Filter NOT EXISTS (subquery 1)
         From computers AS c (table 1)
           FullScan (scan: the table's keys)
-        Subquery 1 (run once per row, to its end)
+        Subquery 1 (run once for each value of c.maker, to its end)
           Filter NOT EXISTS (subquery 1)
             From wanted AS w (table 2)
               FullScan (scan: the table's keys)
@@ -120,15 +151,16 @@ plan:
 -----------
  commodore
 (1 row)
-rows visited: 44
+rows visited: 30
 ```]
 
-The middle subquery still runs once per computer. Its test is the inner `NOT EXISTS`, and the planner
-doesn't look inside a subquery to see which rows it names, so it assumes the worst. It reads the two
-wanted years for each of the 11 computers. That's $11 + 11 dot 2 + 11 = 44$ records, against 275, and
-the answer is the same.
+The 11 computers, then the two wanted years for each of the 4 makers, then the 11 computers once more
+for the set: $11 + 4 dot 2 + 11 = 30$ records, against 275, and the same answer. The answers are
+remembered for one statement only, since the next one may find other rows.
 
-The planner leaves a subquery alone when it tests the row around it in any other way:
+== Moving a test out
+
+A test in a subquery that names only the row around it doesn't depend on the subquery at all:
 
 #output(title: "$ sql DIR \"SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.maker = c.maker AND c.year = 1979)\" --sorted", size: 6.8pt)[```
 plan:
@@ -136,42 +168,56 @@ plan:
     Filter EXISTS (subquery 1)
       From computers AS c (table 1)
         FullScan (scan: the table's keys)
-      Subquery 1 (run once per row, to its end)
-        Filter k.maker = c.maker AND c.year = 1979
-          From consoles AS k (table 3)
-            FullScan (scan: the table's keys)
+      Subquery 1 (hash semi-join on k.maker = c.maker: run once, only for rows with c.year = 1979)
+        From consoles AS k (table 3)
+          FullScan (scan: the table's keys)
+ c.key
+-----------
+ atari-400
+ atari-800
+(2 rows)
+rows visited: 14
 ```]
 
-`c.year = 1979` doesn't depend on the subquery at all. It could move out to the `WHERE` around it, and
-then the rest would be a hash semi-join. That's pushing a test to where it belongs, which @ch-product
-left as a todo as well.
+`c.year = 1979` moves out of the subquery, and is checked on each computer first. What's left of the
+subquery uses the computer only in `k.maker = c.maker`, so it's a hash semi-join. It reads 14
+records, the computers and the consoles once, where running it per row read 44. The test still decides
+the answer for `NOT EXISTS`: a computer that fails it has no matching row, so it's kept.
+
+It's the push-down @ch-product left as a todo, inside out. There a test on one table moves below the
+product, here a test on the outer row moves out of the subquery. Either way, a test runs as soon as
+the attributes it names are there.
 
 == What they cost
 
 The data of @ch-division's `division-cost`, in a sorted store, and a `consoles` table that holds the key
 of every tenth computer. Running each subquery once per row is only measured at the smallest
-size:#footnote[The program is #repo("book/code/ch14/src/bin/semi-cost.rs"). Each time is one run, and
+size, and the lookup only for the second query:#footnote[The program is #repo("book/code/ch14/src/bin/semi-cost.rs"). Each time is one run, and
 varies from run to run, here more than usual: the machine was busy. The counts don't vary.]
 
 #output(title: "$ semi-cost DIR")[```
   rows query     how         answer       read        ms
-   366 division  per row         66     269010    1661.3
-   366 division  semi-join       66       1464      28.2
-   366 by key    per row         36      13542     156.5
-   366 by key    semi-join       36        402       5.3
-  3666 division  semi-join      666      14664      98.0
-  3666 by key    semi-join      366       4032      44.8
- 36666 division  semi-join     6666     146664     462.4
- 36666 by key    semi-join     3666      40332     126.6
+   366 division  per row         66     269010     246.9
+   366 division  planner         66        932       1.1
+   366 by key    per row         36      13542      12.7
+   366 by key    lookup          36        402       0.5
+   366 by key    planner         36        402       0.4
+  3666 division  planner        666       9332      11.4
+  3666 by key    lookup         366       4032       4.5
+  3666 by key    planner        366       4032       3.2
+ 36666 division  planner       6666      93332     178.2
+ 36666 by key    lookup        3666      40332      74.1
+ 36666 by key    planner       3666      40332      50.3
 ```]
 
-Division as a double `NOT EXISTS` now reads $n + n m + n$ records: the computers, the wanted years once
-per computer, and the computers again to build the set. At 366 rows that's 1,464 against 269,010. It
-grows linearly, so ten times the rows is ten times the records. `DIVIDE BY` still reads less, $n + m$,
-because it doesn't read `wanted` once per computer. It reads four times fewer, where before it read
-seven hundred times fewer.
+Division as a double `NOT EXISTS` now reads $2 n + d m$ records, with `d` the number of makers: the
+computers, the wanted years once per maker, and the computers again for the set. At 366 rows that's
+932 against 269,010, and it grows linearly. `DIVIDE BY` reads $n + m$, 368. That's two and a half
+times fewer where it was seven hundred times fewer.
 
-The lookup reads `n` computers and one record for each console found: 402 at 366 rows, against 13,542.
+Every console here names a computer, so the lookup and the merge read the same records: `n`, and one
+per console. The merge is still faster, by about a third: it walks the consoles once, where the lookup
+probes the keydir and reads a record for each.
 
 That's a semi-join: the `EXISTS` subquery, run as a join that keeps one side.
 
@@ -181,14 +227,14 @@ That's a semi-join: the `EXISTS` subquery, run as a join that keeps one side.
   [When the subquery's equality names its table's key, each row does one `get`.],
   [When a correlated subquery uses the row around it only in equalities, it can run once, into a hash
    set that each row looks itself up in. That's decorrelation.],
-  [A subquery that tests the row around it any other way still runs once per row.],
-  [Measured: the double `NOT EXISTS` at 366 rows reads 1,464 records instead of 269,010, and grows
+  [A subquery that needs the row around it any other way runs once for each value of the attributes it
+   names, and a test that names only that row moves out of it.],
+  [Measured: the double `NOT EXISTS` at 366 rows reads 932 records instead of 269,010, and grows
    linearly.],
 )
 
 #todo(
-  [Decorrelate a subquery whose own subquery names only its rows, so the middle `NOT EXISTS` of
-   division runs once too.],
-  [Move a test that names only the row around a subquery out of it.],
-  [A merge semi-join, from two sorted scans, for a store that is already in order.],
+  [Choose between lookup and merge from the sizes of the tables, as @ch-join's todo says for joins.],
+  [Run a correlated subquery once for all its values, grouped, instead of once per value: for division,
+   that's `DIVIDE BY`.],
 )

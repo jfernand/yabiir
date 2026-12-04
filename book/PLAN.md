@@ -220,6 +220,11 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   set; anything else still runs per row. `--join=product` turns it off, and Chapter 13's programs are
   pinned to that. Measured in `book/code/ch14/`: division by double `NOT EXISTS` at 366 rows reads
   1,464 records instead of 269,010.
+- **Then (2026-12-04):** Chapter 14's todos. The planner finds every attribute of the rows around a
+  subquery that it names, at any depth; a correlated subquery runs once per value of those and the
+  answer is remembered for the statement. A test that names only the row around a subquery moves out
+  of it. key = key in a sorted store is a merge semi-join (Chapter 11's rule). Division by double
+  `NOT EXISTS` now reads 932 records at 366 rows.
 
 ### 9. The relational calculus
 

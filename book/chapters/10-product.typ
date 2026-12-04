@@ -122,7 +122,7 @@ error: computers.maker and consoles.year are in different domains
 The `atari` query of the last section has the same waste in a smaller form. Its filter tests only
 the first table, but runs on top of the product, so the inner scan runs once for each of the three
 computers, and two of those three passes are discarded. Filtering `first` before the product would
-read 3 + 3 = 6 records instead of 12.
+read 3 + 3 = 6 records instead of 12, and @ch-join's planner does that.
 
 == What it costs
 
@@ -163,8 +163,3 @@ key, or walk both tables in order at once. That's a join, and it's the next chap
    hashed one.],
 )
 
-#todo(
-  [Pushing a test on one table below the product, so the inner table is read only for the rows that
-   pass it.],
-  [More than one comparison in a `WHERE`, with `AND`.],
-)

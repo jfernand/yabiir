@@ -20,3 +20,7 @@ wanted empty
 NOT EXISTS, once per row     11  apple, atari, commodore, sinclair
 NOT EXISTS, planned          11  apple, atari, commodore, sinclair
 DIVIDE BY                    11  apple, atari, commodore, sinclair
+
+oldest
+NOT EXISTS, once per row    132  apple-ii, pet
+NOT EXISTS, planned          77  apple-ii, pet

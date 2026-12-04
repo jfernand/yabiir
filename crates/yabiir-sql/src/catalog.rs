@@ -7,11 +7,13 @@
 //! insert-select := INSERT INTO name query
 //! attribute := name TEXT [REFERENCES name] | name INTEGER
 //! query     := select [ (UNION | INTERSECT | EXCEPT | DIVIDE BY) select ]
-//! select    := SELECT [DISTINCT] fields FROM source { ',' source }
-//!              [WHERE predicate { AND predicate }]
+//! select    := SELECT [DISTINCT] fields FROM source { ',' source } [WHERE condition]
 //! source    := name [ [AS] name ]
-//! predicate := comparison | [NOT] EXISTS '(' select ')'
-//! comparison := field '=' literal | field '=' field | field BETWEEN literal AND literal
+//! condition := conjunction { OR conjunction }
+//! conjunction := predicate { AND predicate }
+//! predicate := [NOT] ( comparison | EXISTS '(' select ')' | '(' condition ')' )
+//! comparison := field op (literal | field) | field [NOT] BETWEEN literal AND literal
+//! op        := '=' | '<>' | '<' | '<=' | '>' | '>='
 //! field     := name | name '.' name
 //! ```
 //!
@@ -42,7 +44,7 @@ use yabiir::{Bitcask, Cond, Engine, KeyOrder, Op};
 
 use crate::parse::{ParseError, Parser, Token, tokenize};
 use crate::table::{
-    self, Condition, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Guard, Held, Hold,
+    self, Cmp, Condition, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Guard, Held, Hold,
     Insert, Plan, Rows, Schema, Select, Sql, Test, Update, UpdatePlan, Updated, WRITE_ATTEMPTS,
     back_off,
 };
@@ -103,7 +105,28 @@ pub struct Comparison {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Against {
     Literal(Test),
+    /// `=` another attribute.
     Attribute(String),
+    /// `<>`, `<`, `<=`, `>` or `>=` another attribute.
+    Order(Cmp, String),
+}
+
+impl Comparison {
+    /// The comparison that passes exactly when this one doesn't.
+    fn negated(self) -> Comparison {
+        let against = match self.against {
+            Against::Literal(test) => Against::Literal(test.negated()),
+            Against::Attribute(other) => Against::Order(Cmp::NotEquals, other),
+            Against::Order(cmp, other) => match cmp.negated() {
+                Some(cmp) => Against::Order(cmp, other),
+                None => Against::Attribute(other),
+            },
+        };
+        Comparison {
+            field: self.field,
+            against,
+        }
+    }
 }
 
 /// `SELECT … FROM a, b, …`: σ and π over the Cartesian product of the
@@ -127,6 +150,26 @@ pub enum Predicate {
         negated: bool,
         query: Box<Product>,
     },
+    /// Alternatives, any of which a row can pass: each is tests joined by
+    /// `AND`.
+    Or(Vec<Vec<Predicate>>),
+    Not(Box<Predicate>),
+}
+
+impl Predicate {
+    /// `NOT` this. A comparison turns into its opposite, so `NOT year = 1982`
+    /// is `year <> 1982`.
+    fn negated(self) -> Predicate {
+        match self {
+            Predicate::Compare(c) => Predicate::Compare(c.negated()),
+            Predicate::Exists { negated, query } => Predicate::Exists {
+                negated: !negated,
+                query,
+            },
+            Predicate::Not(p) => *p,
+            or => Predicate::Not(Box::new(or)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,11 +330,14 @@ fn select(p: &mut Parser) -> Result<Product, ParseError> {
     let mut conditions = Vec::new();
     if p.is_word("WHERE") {
         p.advance();
-        conditions.push(predicate(p)?);
-        while p.is_word("AND") {
-            p.advance();
-            conditions.push(predicate(p)?);
-        }
+        let mut alternatives = disjunction(p)?;
+        conditions = if alternatives.len() == 1 {
+            alternatives
+                .pop()
+                .unwrap_or_default()
+        } else {
+            vec![Predicate::Or(alternatives)]
+        };
     }
     Ok(Product {
         distinct,
@@ -301,18 +347,50 @@ fn select(p: &mut Parser) -> Result<Product, ParseError> {
     })
 }
 
-/// `comparison | [NOT] EXISTS (select)`.
-fn predicate(p: &mut Parser) -> Result<Predicate, ParseError> {
-    let negated = p.is_word("NOT");
-    if negated {
+/// `conjunction {OR conjunction}`: the alternatives.
+fn disjunction(p: &mut Parser) -> Result<Vec<Vec<Predicate>>, ParseError> {
+    let mut alternatives = vec![conjunction(p)?];
+    while p.is_word("OR") {
         p.advance();
+        alternatives.push(conjunction(p)?);
+    }
+    Ok(alternatives)
+}
+
+/// `predicate {AND predicate}`.
+fn conjunction(p: &mut Parser) -> Result<Vec<Predicate>, ParseError> {
+    let mut predicates = vec![predicate(p)?];
+    while p.is_word("AND") {
+        p.advance();
+        predicates.push(predicate(p)?);
+    }
+    Ok(predicates)
+}
+
+/// `[NOT] (comparison | EXISTS (select) | (condition))`.
+fn predicate(p: &mut Parser) -> Result<Predicate, ParseError> {
+    if p.is_word("NOT") {
+        p.advance();
+        return Ok(predicate(p)?.negated());
+    }
+    if *p.peek() == Token::LeftParen {
+        p.advance();
+        let mut alternatives = disjunction(p)?;
+        if *p.peek() != Token::RightParen {
+            return Err(p.error("')'"));
+        }
+        p.advance();
+        return Ok(match alternatives.as_mut_slice() {
+            [one] if one.len() == 1 => one
+                .pop()
+                .expect("one"),
+            _ => Predicate::Or(alternatives),
+        });
     }
     if !p.is_word("EXISTS") {
-        if negated {
-            return Err(p.error("EXISTS"));
-        }
         return Ok(Predicate::Compare(comparison(p)?));
     }
+    let negated = false;
     p.advance();
     if *p.peek() != Token::LeftParen {
         return Err(p.error("'('"));
@@ -415,24 +493,28 @@ fn source(p: &mut Parser) -> Result<Source, ParseError> {
     Ok(Source { table, alias })
 }
 
-/// `field '=' (literal | field) | field BETWEEN literal AND literal`.
+/// `field op (literal | field) | field [NOT] BETWEEN literal AND literal`.
 fn comparison(p: &mut Parser) -> Result<Comparison, ParseError> {
     let field = table::name(p, "a field")?;
-    let against = match p.peek() {
-        Token::Equals => {
-            p.advance();
-            match p.peek() {
-                Token::Word(_) => Against::Attribute(table::name(p, "a field or a literal")?),
-                _ => Against::Literal(Test::Equals(table::literal(p)?)),
-            }
+    let op = match p.peek() {
+        Token::Equals => None,
+        Token::Order(cmp) => Some(*cmp),
+        _ => {
+            return Ok(Comparison {
+                field,
+                against: Against::Literal(table::test(p)?),
+            });
         }
-        Token::Word(w) if w == "BETWEEN" => {
-            p.advance();
-            let low = table::literal(p)?;
-            p.expect_word("AND")?;
-            Against::Literal(Test::Between(low, table::literal(p)?))
+    };
+    let start = p.next;
+    p.advance();
+    let against = match (p.peek(), op) {
+        (Token::Word(_), None) => Against::Attribute(table::name(p, "a field or a literal")?),
+        (Token::Word(_), Some(cmp)) => Against::Order(cmp, table::name(p, "a field or a literal")?),
+        _ => {
+            p.next = start;
+            Against::Literal(table::test(p)?)
         }
-        _ => return Err(p.error("'=' or BETWEEN")),
     };
     Ok(Comparison { field, against })
 }
@@ -460,7 +542,8 @@ pub struct Database<'a> {
 /// How a product with an equality between its two tables is computed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinMethod {
-    /// Every pair, then the test: nested folds.
+    /// The plan as the query is written: every pair, by nested folds, then
+    /// the tests, with each subquery run once per row.
     Product,
     /// For each row of one table, a `get` on the other, whose key the
     /// equality names.
@@ -926,69 +1009,16 @@ impl<'a> Database<'a> {
                 full_scan: self.full_scan(),
             });
         }
-        // A row is tested with the rows of the queries around it after it.
-        let env: Vec<(String, Domain)> = columns
-            .iter()
-            .chain(outer)
-            .cloned()
-            .collect();
-        let find = |name: &str| match resolve(&columns, name) {
-            Err(Error::NoSuchField(_)) => resolve(outer, name).map(|i| i + columns.len()),
-            found => found,
-        };
+        // Rows come out in key order: a merge semi-join can follow them.
+        let ordered = leaves.len() == 1
+            && in_key_order(&leaves[0].plan)
+            && self
+                .store
+                .key_order()
+                == KeyOrder::Sorted;
         let mut filters = Vec::new();
         for predicate in &product.conditions {
-            let c = match predicate {
-                Predicate::Compare(c) => c,
-                Predicate::Exists { negated, query } => {
-                    let plan = self.product(query, &env)?;
-                    // Rows come out in key order: a merge can follow them.
-                    let ordered = leaves.len() == 1
-                        && in_key_order(&leaves[0].plan)
-                        && self
-                            .store
-                            .key_order()
-                            == KeyOrder::Sorted;
-                    filters.push(self.exists(*negated, plan, ordered));
-                    continue;
-                }
-            };
-            let index = find(&c.field)?;
-            let check = match &c.against {
-                Against::Literal(test) => {
-                    let literals: Vec<&Datum> = match test {
-                        Test::Equals(v) => vec![v],
-                        Test::Between(low, high) => vec![low, high],
-                    };
-                    for v in literals {
-                        if v.domain() != env[index].1 {
-                            return Err(Error::Domain {
-                                field: env[index]
-                                    .0
-                                    .clone(),
-                                domain: env[index].1,
-                                found: Sql(v).to_string(),
-                            });
-                        }
-                    }
-                    Check::Literal(test.clone())
-                }
-                Against::Attribute(other) => {
-                    let other = find(other)?;
-                    if env[index].1 != env[other].1 {
-                        return Err(Error::DifferentDomains {
-                            left: env[index]
-                                .0
-                                .clone(),
-                            right: env[other]
-                                .0
-                                .clone(),
-                        });
-                    }
-                    Check::Attribute(other)
-                }
-            };
-            filters.push(Filter::Compare(index, check));
+            filters.push(self.filter(predicate, &columns, outer, ordered)?);
         }
         let project = match &product.fields {
             Fields::All => None,
@@ -1018,6 +1048,7 @@ impl<'a> Database<'a> {
             }
             None => Join::Nested,
         };
+        self.push_down(&mut leaves, &mut filters, join)?;
         Ok(ProductPlan {
             leaves,
             columns,
@@ -1027,6 +1058,154 @@ impl<'a> Database<'a> {
             project,
             distinct: product.distinct,
         })
+    }
+
+    /// The test `predicate` over a product with attributes `columns`, inside
+    /// queries with attributes `outer`. A row is tested with the rows of the
+    /// queries around it after it.
+    fn filter(
+        &self,
+        predicate: &Predicate,
+        columns: &[(String, Domain)],
+        outer: &[(String, Domain)],
+        ordered: bool,
+    ) -> Result<Filter, Error> {
+        let env: Vec<(String, Domain)> = columns
+            .iter()
+            .chain(outer)
+            .cloned()
+            .collect();
+        let find = |name: &str| match resolve(columns, name) {
+            Err(Error::NoSuchField(_)) => resolve(outer, name).map(|i| i + columns.len()),
+            found => found,
+        };
+        let c = match predicate {
+            Predicate::Compare(c) => c,
+            Predicate::Exists { negated, query } => {
+                let plan = self.product(query, &env)?;
+                return Ok(self.exists(*negated, plan, ordered));
+            }
+            Predicate::Or(alternatives) => {
+                let mut out = Vec::new();
+                for alternative in alternatives {
+                    let mut all = Vec::new();
+                    for p in alternative {
+                        all.push(self.filter(p, columns, outer, false)?);
+                    }
+                    out.push(all);
+                }
+                return Ok(Filter::Or(out));
+            }
+            Predicate::Not(p) => {
+                return Ok(Filter::Not(Box::new(
+                    self.filter(p, columns, outer, false)?,
+                )));
+            }
+        };
+        let index = find(&c.field)?;
+        let other = |other: &str| -> Result<usize, Error> {
+            let other = find(other)?;
+            if env[index].1 != env[other].1 {
+                return Err(Error::DifferentDomains {
+                    left: env[index]
+                        .0
+                        .clone(),
+                    right: env[other]
+                        .0
+                        .clone(),
+                });
+            }
+            Ok(other)
+        };
+        let check = match &c.against {
+            Against::Literal(test) => {
+                for v in test.literals() {
+                    if v.domain() != env[index].1 {
+                        return Err(Error::Domain {
+                            field: env[index]
+                                .0
+                                .clone(),
+                            domain: env[index].1,
+                            found: Sql(v).to_string(),
+                        });
+                    }
+                }
+                Check::Literal(test.clone())
+            }
+            Against::Attribute(name) => Check::Attribute(other(name)?),
+            Against::Order(cmp, name) => Check::Order(*cmp, other(name)?),
+        };
+        Ok(Filter::Compare(index, check))
+    }
+
+    /// Move a test of one table's attribute against a literal into that
+    /// table's leaf, below the product, so the tables after it are read only
+    /// for the rows that pass. One test per table, a key's first: a leaf
+    /// takes one condition, and on the key it's a `get` or a range. A table
+    /// a lookup join reads by key keeps its tests above the join.
+    fn push_down(
+        &self,
+        leaves: &mut [Leaf],
+        filters: &mut Vec<Filter>,
+        join: Join,
+    ) -> Result<(), Error> {
+        if leaves.len() < 2 || self.join == Some(JoinMethod::Product) {
+            return Ok(());
+        }
+        let mut offset = 0;
+        for (l, leaf) in leaves
+            .iter_mut()
+            .enumerate()
+        {
+            let width = leaf
+                .table
+                .schema
+                .columns
+                .len();
+            let range = offset..offset + width;
+            offset += width;
+            if matches!(join, Join::Lookup { inner, .. } if inner == l) {
+                continue;
+            }
+            let mine = |f: &Filter| matches!(f, Filter::Compare(i, Check::Literal(_)) if range.contains(i));
+            let Some(at) = filters
+                .iter()
+                .position(|f| mine(f) && matches!(f, Filter::Compare(i, _) if *i == range.start))
+                .or_else(|| {
+                    filters
+                        .iter()
+                        .position(mine)
+                })
+            else {
+                continue;
+            };
+            let Filter::Compare(i, Check::Literal(test)) = filters.remove(at) else {
+                unreachable!("found above");
+            };
+            let condition = Condition {
+                field: leaf
+                    .table
+                    .schema
+                    .columns[i - range.start]
+                    .0
+                    .clone(),
+                test,
+            };
+            let select = Select {
+                distinct: false,
+                fields: Fields::All,
+                condition: Some(condition),
+            };
+            leaf.plan = table::plan(
+                &select,
+                &leaf
+                    .table
+                    .schema,
+                self.store
+                    .key_order(),
+            )?;
+        }
+        Ok(())
     }
 
     /// The plan of one side of a query, and the attributes of its answer.
@@ -1128,16 +1307,12 @@ impl<'a> Database<'a> {
         {
             let uses = filter.uses();
             match &filter {
-                Filter::Compare(i, check)
-                    if uses
+                f if !f.has_subquery()
+                    && uses
                         .iter()
                         .all(|&u| u >= width) =>
                 {
-                    let check = match check {
-                        Check::Attribute(j) => Check::Attribute(j - width),
-                        literal => literal.clone(),
-                    };
-                    guard.push(Filter::Compare(i - width, check));
+                    guard.push(f.shifted(width));
                     continue;
                 }
                 Filter::Compare(i, Check::Attribute(j)) if (*i < width) != (*j < width) => {
@@ -1148,7 +1323,7 @@ impl<'a> Database<'a> {
                     correlated |= uses
                         .iter()
                         .any(|&u| u >= width);
-                    nested |= matches!(filter, Filter::Exists { .. });
+                    nested |= filter.has_subquery();
                     rest.push(filter.clone());
                 }
             }
@@ -1395,6 +1570,121 @@ impl<'a> Database<'a> {
         Ok(set)
     }
 
+    /// Whether the row whose attributes, with those of the rows around it,
+    /// are `env` passes `filter`. `merge` is the state of a merge semi-join:
+    /// its subquery's keys, and how far the rows have come.
+    fn holds(
+        &self,
+        filter: &Filter,
+        env: &[Datum],
+        memo: &Memo,
+        visited: &mut usize,
+        merge: Option<&mut (Vec<Datum>, usize)>,
+    ) -> Result<bool, Error> {
+        Ok(match filter {
+            Filter::Compare(i, Check::Order(cmp, j)) => cmp.holds(&env[*i], &env[*j]),
+            Filter::Or(alternatives) => {
+                for all in alternatives {
+                    let mut passed = true;
+                    for f in all {
+                        if !self.holds(f, env, memo, visited, None)? {
+                            passed = false;
+                            break;
+                        }
+                    }
+                    if passed {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            Filter::Not(f) => !self.holds(f, env, memo, visited, None)?,
+            Filter::Compare(i, Check::Literal(test)) => test.holds_for(&env[*i]),
+            Filter::Compare(i, Check::Attribute(j)) => env[*i] == env[*j],
+            Filter::Exists { negated, guard, .. } if !passes(guard, env) => *negated,
+            Filter::Exists {
+                negated,
+                plan,
+                semi,
+                ..
+            } => {
+                let found = match semi {
+                    Semi::Nested { names: None } => {
+                        let found = self.run_product_in(plan, env, memo)?;
+                        *visited += found.visited;
+                        !found
+                            .rows
+                            .is_empty()
+                    }
+                    Semi::Nested { names: Some(names) } => {
+                        let key = (
+                            &**plan as *const ProductPlan as usize,
+                            names
+                                .iter()
+                                .map(|&i| env[i].clone())
+                                .collect::<Vec<_>>(),
+                        );
+                        let known = memo
+                            .answers
+                            .borrow()
+                            .get(&key)
+                            .copied();
+                        match known {
+                            Some(found) => found,
+                            None => {
+                                let found = self.run_product_in(plan, env, memo)?;
+                                *visited += found.visited;
+                                let found = !found
+                                    .rows
+                                    .is_empty();
+                                memo.answers
+                                    .borrow_mut()
+                                    .insert(key, found);
+                                found
+                            }
+                        }
+                    }
+                    Semi::Merge => {
+                        let Some((keys, at)) = merge else {
+                            unreachable!("read before the rows");
+                        };
+                        while *at < keys.len() && keys[*at] < env[0] {
+                            *at += 1;
+                        }
+                        *at < keys.len() && keys[*at] == env[0]
+                    }
+                    Semi::Lookup { probe } => {
+                        let Datum::Text(key) = &env[*probe] else {
+                            unreachable!("a key is text");
+                        };
+                        let leaf = &plan.leaves[0];
+                        let found = table::execute_in(
+                            &Plan::Get(key.clone()),
+                            &leaf
+                                .table
+                                .schema,
+                            self.extent(&leaf.table),
+                        )?;
+                        *visited += found.visited;
+                        found
+                            .rows
+                            .iter()
+                            .any(|row| passes(&plan.filters, row))
+                    }
+                    Semi::Hash { own, probe } => {
+                        let set = self.hash_set(plan, own, memo, visited)?;
+                        let values: Vec<Datum> = probe
+                            .iter()
+                            .map(|&i| env[i].clone())
+                            .collect();
+                        set.contains(&values)
+                    }
+                };
+                found != *negated
+            }
+        })
+    }
+
     fn run_product_in(
         &self,
         plan: &ProductPlan,
@@ -1451,91 +1741,7 @@ impl<'a> Database<'a> {
                     .iter()
                     .enumerate()
                 {
-                    let holds = match filter {
-                        Filter::Compare(i, Check::Literal(test)) => test.holds_for(&env[*i]),
-                        Filter::Compare(i, Check::Attribute(j)) => env[*i] == env[*j],
-                        Filter::Exists { negated, guard, .. } if !passes(guard, &env) => *negated,
-                        Filter::Exists {
-                            negated,
-                            plan,
-                            semi,
-                            ..
-                        } => {
-                            let found = match semi {
-                                Semi::Nested { names: None } => {
-                                    let found = self.run_product_in(plan, &env, memo)?;
-                                    visited += found.visited;
-                                    !found
-                                        .rows
-                                        .is_empty()
-                                }
-                                Semi::Nested { names: Some(names) } => {
-                                    let key = (
-                                        &**plan as *const ProductPlan as usize,
-                                        names
-                                            .iter()
-                                            .map(|&i| env[i].clone())
-                                            .collect::<Vec<_>>(),
-                                    );
-                                    let known = memo
-                                        .answers
-                                        .borrow()
-                                        .get(&key)
-                                        .copied();
-                                    match known {
-                                        Some(found) => found,
-                                        None => {
-                                            let found = self.run_product_in(plan, &env, memo)?;
-                                            visited += found.visited;
-                                            let found = !found
-                                                .rows
-                                                .is_empty();
-                                            memo.answers
-                                                .borrow_mut()
-                                                .insert(key, found);
-                                            found
-                                        }
-                                    }
-                                }
-                                Semi::Merge => {
-                                    let Some((keys, at)) = &mut merges[f] else {
-                                        unreachable!("read before the rows");
-                                    };
-                                    while *at < keys.len() && keys[*at] < env[0] {
-                                        *at += 1;
-                                    }
-                                    *at < keys.len() && keys[*at] == env[0]
-                                }
-                                Semi::Lookup { probe } => {
-                                    let Datum::Text(key) = &env[*probe] else {
-                                        unreachable!("a key is text");
-                                    };
-                                    let leaf = &plan.leaves[0];
-                                    let found = table::execute_in(
-                                        &Plan::Get(key.clone()),
-                                        &leaf
-                                            .table
-                                            .schema,
-                                        self.extent(&leaf.table),
-                                    )?;
-                                    visited += found.visited;
-                                    found
-                                        .rows
-                                        .iter()
-                                        .any(|row| passes(&plan.filters, row))
-                                }
-                                Semi::Hash { own, probe } => {
-                                    let set = self.hash_set(plan, own, memo, &mut visited)?;
-                                    let values: Vec<Datum> = probe
-                                        .iter()
-                                        .map(|&i| env[i].clone())
-                                        .collect();
-                                    set.contains(&values)
-                                }
-                            };
-                            found != *negated
-                        }
-                    };
+                    let holds = self.holds(filter, &env, memo, &mut visited, merges[f].as_mut())?;
                     if !holds {
                         continue 'rows;
                     }
@@ -1941,7 +2147,10 @@ impl Leaf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Check {
     Literal(Test),
+    /// `=` another attribute.
     Attribute(usize),
+    /// `<>`, `<` and the like, against another attribute.
+    Order(Cmp, usize),
 }
 
 /// One test of a product's `WHERE`. Attributes are numbered across the
@@ -1949,6 +2158,10 @@ enum Check {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Filter {
     Compare(usize, Check),
+    /// Alternatives, each tests joined by `AND`: a row passes when it passes
+    /// all the tests of any of them.
+    Or(Vec<Vec<Filter>>),
+    Not(Box<Filter>),
     /// A subquery: whether it has a row, for each row the test sees.
     Exists {
         negated: bool,
@@ -1961,12 +2174,58 @@ enum Filter {
 }
 
 impl Filter {
+    /// Whether it has a subquery, at any depth.
+    fn has_subquery(&self) -> bool {
+        match self {
+            Filter::Compare(..) => false,
+            Filter::Exists { .. } => true,
+            Filter::Or(alternatives) => alternatives
+                .iter()
+                .flatten()
+                .any(Filter::has_subquery),
+            Filter::Not(f) => f.has_subquery(),
+        }
+    }
+
+    /// The same test with every attribute numbered `by` lower: a test of
+    /// the rows around a subquery, moved out to them.
+    fn shifted(&self, by: usize) -> Filter {
+        match self {
+            Filter::Compare(i, check) => Filter::Compare(
+                i - by,
+                match check {
+                    Check::Attribute(j) => Check::Attribute(j - by),
+                    Check::Order(cmp, j) => Check::Order(*cmp, j - by),
+                    literal => literal.clone(),
+                },
+            ),
+            Filter::Or(alternatives) => Filter::Or(
+                alternatives
+                    .iter()
+                    .map(|all| {
+                        all.iter()
+                            .map(|f| f.shifted(by))
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            Filter::Not(f) => Filter::Not(Box::new(f.shifted(by))),
+            Filter::Exists { .. } => unreachable!("a subquery isn't moved"),
+        }
+    }
+
     /// The attributes the test names, in the numbering of the product it's
     /// in: its own, then those of the rows around it.
     fn uses(&self) -> std::collections::BTreeSet<usize> {
         match self {
-            Filter::Compare(i, Check::Attribute(j)) => [*i, *j].into(),
+            Filter::Compare(i, Check::Attribute(j) | Check::Order(_, j)) => [*i, *j].into(),
             Filter::Compare(i, Check::Literal(_)) => [*i].into(),
+            Filter::Or(alternatives) => alternatives
+                .iter()
+                .flatten()
+                .flat_map(Filter::uses)
+                .collect(),
+            Filter::Not(f) => f.uses(),
             Filter::Exists {
                 plan, semi, guard, ..
             } => {
@@ -2109,6 +2368,11 @@ fn passes(filters: &[Filter], row: &[Datum]) -> bool {
         .all(|filter| match filter {
             Filter::Compare(i, Check::Literal(test)) => test.holds_for(&row[*i]),
             Filter::Compare(i, Check::Attribute(j)) => row[*i] == row[*j],
+            Filter::Compare(i, Check::Order(cmp, j)) => cmp.holds(&row[*i], &row[*j]),
+            Filter::Or(alternatives) => alternatives
+                .iter()
+                .any(|all| passes(all, row)),
+            Filter::Not(f) => !passes(std::slice::from_ref(&**f), row),
             Filter::Exists { .. } => unreachable!("only tests of attributes are checked here"),
         })
 }
@@ -2430,14 +2694,27 @@ impl ProductPlan {
         let mut tests = Vec::new();
         for filter in filters {
             tests.push(match filter {
-                Filter::Compare(i, Check::Literal(Test::Equals(v))) => {
-                    format!("{} = {}", self.name(*i), Sql(v))
-                }
-                Filter::Compare(i, Check::Literal(Test::Between(low, high))) => {
-                    format!("{} BETWEEN {} AND {}", self.name(*i), Sql(low), Sql(high))
+                Filter::Compare(i, Check::Literal(test)) => {
+                    format!("{} {}", self.name(*i), test.sql())
                 }
                 Filter::Compare(i, Check::Attribute(j)) => {
                     format!("{} = {}", self.name(*i), self.name(*j))
+                }
+                Filter::Compare(i, Check::Order(cmp, j)) => {
+                    format!("{} {} {}", self.name(*i), cmp.sql(), self.name(*j))
+                }
+                Filter::Or(alternatives) => {
+                    let alternatives: Vec<String> = alternatives
+                        .iter()
+                        .map(|all| self.tests(all, subqueries))
+                        .collect();
+                    format!("({})", alternatives.join(" OR "))
+                }
+                Filter::Not(f) => {
+                    format!(
+                        "NOT ({})",
+                        self.tests(std::slice::from_ref(&**f), subqueries)
+                    )
                 }
                 Filter::Exists {
                     negated,
@@ -3252,8 +3529,10 @@ mod tests {
                 no_key.contains("(merge)\n  Sort by computers.maker"),
                 "{no_key}"
             );
+            // A test against a literal goes below the product, into its table.
             assert!(
-                literal.starts_with("Filter computers.maker = 'ascii'\n  Product"),
+                literal.starts_with("Product")
+                    && literal.contains("From computers (table 1)\n    Filter maker = 'ascii'"),
                 "{literal}"
             );
         }
@@ -3547,7 +3826,7 @@ mod tests {
                 "SELECT year FROM computers DIVIDE BY SELECT year FROM consoles",
                 |e| matches!(e, Error::NotDivisible { .. }),
             ),
-            ("SELECT key FROM computers WHERE NOT key = 'c64'", |e| {
+            ("SELECT key FROM computers WHERE NOT", |e| {
                 matches!(e, Error::Parse(_))
             }),
             (
@@ -3636,6 +3915,125 @@ mod tests {
                 };
                 assert!(visited(&db) <= visited(&per_row), "{text}");
             }
+        }
+    }
+
+    /// A test on one table runs below the product, and reads less.
+    #[test]
+    fn tests_on_one_table_go_below_the_product() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            fill(&db);
+            let as_written = Database::open(&store)
+                .unwrap()
+                .with_join(JoinMethod::Product);
+            for (text, below) in [
+                (
+                    "SELECT a.key, b.key FROM computers a, computers b WHERE a.maker = 'ascii'",
+                    "Filter maker = 'ascii'",
+                ),
+                (
+                    "SELECT a.key, b.key FROM computers a, consoles b WHERE b.key = 'nes'",
+                    "Get 'nes'",
+                ),
+                (
+                    "SELECT a.key, b.year FROM computers a, consoles b \
+                     WHERE a.maker = b.maker AND b.year = 1990",
+                    "Filter year = 1990",
+                ),
+            ] {
+                let plan = plan_of(&db, text);
+                assert!(plan.contains(below), "{text}\n{plan}");
+                assert_eq!(rows(&db, text), rows(&as_written, text), "{text}");
+                let visited = |db: &Database| {
+                    let Outcome::Rows(r) = run(db, text).unwrap() else {
+                        unreachable!()
+                    };
+                    r.visited
+                };
+                assert!(visited(&db) < visited(&as_written), "{text}");
+            }
+        }
+    }
+
+    /// Comparisons beyond `=`, `NOT` and `OR` give what the same test in
+    /// Rust gives.
+    #[test]
+    fn comparisons_not_and_or_agree_with_rust() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE computers (maker TEXT, year INTEGER)").unwrap();
+            let rows_in: Vec<(String, String, i64)> = (0..30)
+                .map(|i| {
+                    (
+                        format!("k{i:02}"),
+                        format!("m{}", i % 4),
+                        1975 + (i * 7) % 12,
+                    )
+                })
+                .collect();
+            for (k, m, y) in &rows_in {
+                run(
+                    &db,
+                    &format!("INSERT INTO computers VALUES ('{k}', '{m}', {y})"),
+                )
+                .unwrap();
+            }
+            type Pred = fn(&str, &str, i64) -> bool;
+            let cases: [(&str, Pred); 9] = [
+                ("year < 1980", |_, _, y| y < 1980),
+                ("year <= 1980", |_, _, y| y <= 1980),
+                ("year > 1983", |_, _, y| y > 1983),
+                ("year >= 1983 AND maker <> 'm1'", |_, m, y| {
+                    y >= 1983 && m != "m1"
+                }),
+                ("NOT year = 1982", |_, _, y| y != 1982),
+                ("year NOT BETWEEN 1978 AND 1984", |_, _, y| {
+                    !(1978..=1984).contains(&y)
+                }),
+                ("maker = 'm0' OR year = 1977", |_, m, y| {
+                    m == "m0" || y == 1977
+                }),
+                (
+                    "key < 'k10' AND (maker = 'm2' OR NOT year < 1981)",
+                    |k, m, y| k < "k10" && (m == "m2" || y >= 1981),
+                ),
+                ("NOT (maker = 'm3' OR year > 1979)", |_, m, y| {
+                    !(m == "m3" || y > 1979)
+                }),
+            ];
+            for (condition, expected) in cases {
+                let text = format!("SELECT key FROM computers WHERE {condition}");
+                let mut want: Vec<String> = rows_in
+                    .iter()
+                    .filter(|(k, m, y)| expected(k, m, *y))
+                    .map(|(k, _, _)| k.clone())
+                    .collect();
+                want.sort();
+                assert_eq!(rows(&db, &text), want, "{text}");
+            }
+            // The oldest computers, as the calculus says it: none is older.
+            let oldest = "SELECT t.key FROM computers t WHERE NOT EXISTS \
+                (SELECT * FROM computers u WHERE u.year < t.year)";
+            let first = rows_in
+                .iter()
+                .map(|(_, _, y)| *y)
+                .min()
+                .unwrap();
+            let mut want: Vec<String> = rows_in
+                .iter()
+                .filter(|(_, _, y)| *y == first)
+                .map(|(k, _, _)| k.clone())
+                .collect();
+            want.sort();
+            assert_eq!(rows(&db, oldest), want);
+            // Deletes take the new comparisons too.
+            run(&db, "DELETE FROM computers WHERE year < 1980").unwrap();
+            assert!(rows(&db, "SELECT key FROM computers WHERE year < 1980").is_empty());
         }
     }
 }

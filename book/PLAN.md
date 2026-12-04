@@ -188,6 +188,8 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   tables as a lookup join (the other side's key), a merge join (no sort when both are keys in a
   sorted store), or a sort-merge, by fixed rules; `Database::with_join` forces one. Measured against
   the product in `book/code/ch11/` (a short run, not a campaign: n ≤ 10,000, product only at 1,000).
+  Later (2026-12-04): a test of one table against a literal is pushed into its leaf, below the
+  product (Chapter 10's todo); `--join=product` means the plan as written.
 
 ### D5. Integrity constraints — foreign keys
 
@@ -239,6 +241,10 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   `EXISTS` as ∃, safety by range), what it can't write (`OR`, `NOT` on a comparison, `<`), and the
   division formula run three ways: double `NOT EXISTS` per row (275 records), planned (30), `DIVIDE BY`
   (13).
+- **Then (2026-12-04):** `<>`, `<`, `<=`, `>`, `>=`, `NOT BETWEEN`, `NOT` and `OR` in `catalog`
+  (and `<`… in single-table `WHERE`s, which `DELETE` and `UPDATE` share). `NOT` on a comparison is
+  planned as the opposite comparison. Chapter 15 now writes the oldest computer as SQL (132 records
+  per row, 77 planned, memoized per `t.year`); the todos of Chapters 5 and 15 on comparisons are done.
 
 ---
 

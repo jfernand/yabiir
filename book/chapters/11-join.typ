@@ -151,6 +151,52 @@ The rules are fixed, not costed: the planner doesn't know how big the tables are
 when a merge of two small tables would beat `n` lookups into a big one. System R's optimizer
 estimated both and chose the cheaper @selinger1979.
 
+== Tests below the join
+
+@ch-product's `atari` query had a test on one table, `first.maker = 'atari'`, over a product, and read
+the second table once for every computer, though only one computer passed. A test that names one
+table's attributes and a literal doesn't need the other table. So the planner moves it into that
+table's leaf, below the product. Run as written, with `--join=product`:
+
+#output(title: "$ sql DIR \"SELECT first.key, second.key FROM computers first, computers second WHERE first.maker = 'atari'\" --sorted --join=product", size: 6.8pt)[```
+plan:
+  Project first.key, second.key
+    Filter first.maker = 'atari'
+      Product (nested folds: each table once per row before it)
+        From computers AS first (table 1)
+          FullScan (scan: the table's keys)
+        From computers AS second (table 1)
+          FullScan (scan: the table's keys)
+```]
+
+And as the planner has it:
+
+#output(title: "$ sql DIR \"SELECT first.key, second.key FROM computers first, computers second WHERE first.maker = 'atari'\" --sorted", size: 6.8pt)[```
+plan:
+  Project first.key, second.key
+    Product (nested folds: each table once per row before it)
+      From computers AS first (table 1)
+        Filter maker = 'atari'
+          FullScan (scan: the table's keys)
+      From computers AS second (table 1)
+        FullScan (scan: the table's keys)
+ first.key | second.key
+-----------+-------------
+ atari-800 | apple-ii
+ atari-800 | atari-800
+ atari-800 | c64
+ atari-800 | zx-spectrum
+(4 rows)
+rows visited: 8
+```]
+
+The same four rows. It reads 8 records where the plan as written read 20: four computers, then four
+more for the one that passed. This is _pushing down_ a selection, the oldest rewrite there is, because
+σ and × commute: $sigma_p (R times S) = sigma_p (R) times S$ when $p$ names only `R`. A test on a key
+becomes a `get` or a range, as in @ch-sql. A leaf takes one test, so a second test on the same table
+stays above. So does a test on a table a lookup reads by key, because the lookup never runs the
+leaf's plan.
+
 == What they cost
 
 `a` has `n` rows, each naming one row of `b` by its key, so every method returns `n`
@@ -161,16 +207,16 @@ run to run.]
 #output(title: "$ join-cost DIR")[```
 SELECT a.key, b.v FROM a, b WHERE a.ref = b.key
 store        n method         read        ms
-hashed    1000 lookup         3004       7.0
-hashed    1000 merge          4008       8.7
-hashed    1000 product     2006004    3451.8
-hashed   10000 lookup        30004      63.9
-hashed   10000 merge         40008      80.9
-sorted    1000 lookup         2000       4.7
-sorted    1000 merge          2000       4.6
-sorted    1000 product     1001000    1571.1
-sorted   10000 lookup        20000      27.6
-sorted   10000 merge         20000      22.2
+hashed    1000 lookup         3004       5.2
+hashed    1000 merge          4008       4.2
+hashed    1000 product     2006004    2110.7
+hashed   10000 lookup        30004      43.9
+hashed   10000 merge         40008      58.4
+sorted    1000 lookup         2000       4.0
+sorted    1000 merge          2000       3.3
+sorted    1000 product     1001000    1509.4
+sorted   10000 lookup        20000      30.2
+sorted   10000 merge         20000      32.0
 ```]
 
 The product isn't run at 10,000 rows: at `n + n²` records it would read a hundred million. Lookup and
@@ -194,6 +240,7 @@ That's a join: σ over ×, computed without building ×.
    order for free when they're keys; otherwise each side is sorted first.],
   [An equi-join drops a row whose foreign key matches nothing, and nothing yet stops such a row from
    being written.],
+  [A test on one table moves below the product, into that table's leaf.],
   [Measured: at 1,000 rows on each side, about 2,000 records read against a million for the
    product, and the joins grow linearly.],
 )
@@ -202,4 +249,5 @@ That's a join: σ over ×, computed without building ×.
   [A hash join, which needs no key and no order.],
   [Joins of three or more tables, and choosing their order.],
   [Cost-based choice between lookup and merge, from the sizes of the tables.],
+  [More than one test pushed into a table, which needs a leaf to take more than one condition.],
 )

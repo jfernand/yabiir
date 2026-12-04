@@ -457,15 +457,98 @@ pub struct Condition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Test {
     Equals(Datum),
+    /// `<>`, `<`, `<=`, `>` or `>=` a literal.
+    Compare(Cmp, Datum),
     /// Both ends included, as in SQL.
     Between(Datum, Datum),
+    NotBetween(Datum, Datum),
+}
+
+/// A comparison other than `=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmp {
+    NotEquals,
+    Less,
+    LessEq,
+    Greater,
+    GreaterEq,
+}
+
+impl Cmp {
+    /// Whether `a` and `b`, compared, pass.
+    pub(crate) fn holds(self, a: &Datum, b: &Datum) -> bool {
+        match self {
+            Cmp::NotEquals => a != b,
+            Cmp::Less => a < b,
+            Cmp::LessEq => a <= b,
+            Cmp::Greater => a > b,
+            Cmp::GreaterEq => a >= b,
+        }
+    }
+
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Cmp::NotEquals => "<>",
+            Cmp::Less => "<",
+            Cmp::LessEq => "<=",
+            Cmp::Greater => ">",
+            Cmp::GreaterEq => ">=",
+        }
+    }
+
+    /// The comparison that passes exactly when this one doesn't, `None` for
+    /// `<>`, whose opposite is `=`.
+    pub(crate) fn negated(self) -> Option<Cmp> {
+        match self {
+            Cmp::NotEquals => None,
+            Cmp::Less => Some(Cmp::GreaterEq),
+            Cmp::LessEq => Some(Cmp::Greater),
+            Cmp::Greater => Some(Cmp::LessEq),
+            Cmp::GreaterEq => Some(Cmp::Less),
+        }
+    }
 }
 
 impl Test {
     pub(crate) fn holds_for(&self, datum: &Datum) -> bool {
         match self {
             Test::Equals(v) => datum == v,
+            Test::Compare(cmp, v) => cmp.holds(datum, v),
             Test::Between(low, high) => low <= datum && datum <= high,
+            Test::NotBetween(low, high) => !(low <= datum && datum <= high),
+        }
+    }
+
+    /// The literals it compares with.
+    pub(crate) fn literals(&self) -> Vec<&Datum> {
+        match self {
+            Test::Equals(v) | Test::Compare(_, v) => vec![v],
+            Test::Between(low, high) | Test::NotBetween(low, high) => vec![low, high],
+        }
+    }
+
+    /// The test that passes exactly when this one doesn't: `NOT`.
+    pub(crate) fn negated(self) -> Test {
+        match self {
+            Test::Equals(v) => Test::Compare(Cmp::NotEquals, v),
+            Test::Compare(cmp, v) => match cmp.negated() {
+                Some(cmp) => Test::Compare(cmp, v),
+                None => Test::Equals(v),
+            },
+            Test::Between(low, high) => Test::NotBetween(low, high),
+            Test::NotBetween(low, high) => Test::Between(low, high),
+        }
+    }
+
+    /// As SQL, after the attribute: `= 'c64'`, `BETWEEN 1 AND 2`.
+    pub(crate) fn sql(&self) -> String {
+        match self {
+            Test::Equals(v) => format!("= {}", Sql(v)),
+            Test::Compare(cmp, v) => format!("{} {}", cmp.sql(), Sql(v)),
+            Test::Between(low, high) => format!("BETWEEN {} AND {}", Sql(low), Sql(high)),
+            Test::NotBetween(low, high) => {
+                format!("NOT BETWEEN {} AND {}", Sql(low), Sql(high))
+            }
         }
     }
 }
@@ -507,9 +590,9 @@ pub enum Value {
     Plus(String, i64),
 }
 
-const RESERVED: [&str; 12] = [
-    "SELECT", "DISTINCT", "WHERE", "BETWEEN", "AND", "INSERT", "INTO", "VALUES", "DELETE", "FROM",
-    "UPDATE", "SET",
+const RESERVED: [&str; 15] = [
+    "SELECT", "DISTINCT", "WHERE", "BETWEEN", "AND", "OR", "NOT", "EXISTS", "INSERT", "INTO",
+    "VALUES", "DELETE", "FROM", "UPDATE", "SET",
 ];
 
 /// Parse one statement.
@@ -583,21 +666,44 @@ pub(crate) fn name(p: &mut Parser, expected: &str) -> Result<String, ParseError>
     }
 }
 
+/// What follows an attribute in a condition: `= literal`, `<> literal`,
+/// `< literal` and the like, or `[NOT] BETWEEN literal AND literal`.
+pub(crate) fn test(p: &mut Parser) -> Result<Test, ParseError> {
+    Ok(
+        match p
+            .peek()
+            .clone()
+        {
+            Token::Equals => {
+                p.advance();
+                Test::Equals(literal(p)?)
+            }
+            Token::Order(cmp) => {
+                p.advance();
+                Test::Compare(cmp, literal(p)?)
+            }
+            Token::Word(w) if w == "BETWEEN" || w == "NOT" => {
+                p.advance();
+                if w == "NOT" {
+                    p.expect_word("BETWEEN")?;
+                }
+                let low = literal(p)?;
+                p.expect_word("AND")?;
+                let high = literal(p)?;
+                if w == "NOT" {
+                    Test::NotBetween(low, high)
+                } else {
+                    Test::Between(low, high)
+                }
+            }
+            _ => return Err(p.error("'=', '<>', '<', '<=', '>', '>=' or BETWEEN")),
+        },
+    )
+}
+
 fn condition(p: &mut Parser) -> Result<Condition, ParseError> {
     let field = name(p, "a field")?;
-    let test = match p.peek() {
-        Token::Equals => {
-            p.advance();
-            Test::Equals(literal(p)?)
-        }
-        Token::Word(w) if w == "BETWEEN" => {
-            p.advance();
-            let low = literal(p)?;
-            p.expect_word("AND")?;
-            Test::Between(low, literal(p)?)
-        }
-        _ => return Err(p.error("'=' or BETWEEN")),
-    };
+    let test = test(p)?;
     Ok(Condition { field, test })
 }
 
@@ -726,12 +832,11 @@ pub fn plan(select: &Select, schema: &Schema, order: KeyOrder) -> Result<Plan, E
         None => None,
         Some(c) => {
             let index = schema.index_of(&c.field)?;
-            match &c.test {
-                Test::Equals(v) => schema.check(index, v)?,
-                Test::Between(low, high) => {
-                    schema.check(index, low)?;
-                    schema.check(index, high)?;
-                }
+            for v in c
+                .test
+                .literals()
+            {
+                schema.check(index, v)?;
             }
             Some((
                 index,
@@ -1027,15 +1132,7 @@ impl Plan {
             Plan::Filter {
                 name, test, input, ..
             } => {
-                match test {
-                    Test::Equals(v) => writeln!(f, "{indent}Filter {name} = {}", Sql(v))?,
-                    Test::Between(low, high) => writeln!(
-                        f,
-                        "{indent}Filter {name} BETWEEN {} AND {}",
-                        Sql(low),
-                        Sql(high)
-                    )?,
-                }
+                writeln!(f, "{indent}Filter {name} {}", test.sql())?;
                 input.explain(f, depth + 1, full_scan)
             }
             Plan::Project { names, input, .. } => {

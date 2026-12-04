@@ -212,12 +212,11 @@ Changing a row instead of removing it writes a new record the same way, and that
 
 #todo(
   [When to merge: the cost of running it against the space it recovers.],
-  [Conditions beyond `=` and `BETWEEN`.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 2
-// body: 9a98b9f5f3dc
+// revision: 3
+// body: 0685efed4046
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; text complete, not reviewed by the author
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

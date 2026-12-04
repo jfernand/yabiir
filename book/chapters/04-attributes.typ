@@ -339,14 +339,13 @@ makes `INSERT` mean what it says. The engine underneath still stores a key and a
 )
 
 #todo(
-  [Store the schema in the store: `CREATE TABLE` and a catalog, when a second table needs them.],
   [What happens to stored rows when a schema changes.],
   [The cost of decoding, measured apart from the cost of reading.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 1
-// body: 748a28610d3a
+// revision: 2
+// body: ee6afc883ebb
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; text complete, not reviewed by the author
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

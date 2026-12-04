@@ -36,6 +36,8 @@ pub(crate) enum Token {
     Word(String),
     Star,
     Equals,
+    /// `<>`, `<`, `<=`, `>`, `>=`.
+    Order(crate::table::Cmp),
     LeftParen,
     RightParen,
     Comma,
@@ -51,6 +53,7 @@ impl fmt::Display for Token {
             Token::Word(w) => write!(f, "{w}"),
             Token::Star => f.write_str("'*'"),
             Token::Equals => f.write_str("'='"),
+            Token::Order(cmp) => write!(f, "'{}'", cmp.sql()),
             Token::LeftParen => f.write_str("'('"),
             Token::RightParen => f.write_str("')'"),
             Token::Comma => f.write_str("','"),
@@ -78,6 +81,21 @@ pub(crate) fn tokenize(text: &str) -> Result<Vec<(usize, Token)>, ParseError> {
             b'=' => {
                 tokens.push((start, Token::Equals));
                 i += 1;
+            }
+            b @ (b'<' | b'>') => {
+                use crate::table::Cmp;
+                let next = bytes
+                    .get(i + 1)
+                    .copied();
+                let (cmp, len) = match (b, next) {
+                    (b'<', Some(b'>')) => (Cmp::NotEquals, 2),
+                    (b'<', Some(b'=')) => (Cmp::LessEq, 2),
+                    (b'<', _) => (Cmp::Less, 1),
+                    (_, Some(b'=')) => (Cmp::GreaterEq, 2),
+                    _ => (Cmp::Greater, 1),
+                };
+                tokens.push((start, Token::Order(cmp)));
+                i += len;
             }
             b'+' => {
                 tokens.push((start, Token::Plus));

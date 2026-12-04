@@ -171,7 +171,8 @@ queries, written as tuple calculus:
   [yabiir-sql], [Tuple calculus],
   [`SELECT key FROM computers WHERE year = 1982`], [${ t."key" : t in "computers" and t."year" = 1982 }$],
   [`FROM computers a, consoles b WHERE a.maker = b.maker`], [${ (a, b) : a in "computers" and b in "consoles" and a."maker" = b."maker" }$],
-  [`… AND …`], [$and$],
+  [`… AND …`, `… OR …`, `NOT …`], [$and$, $or$, $not$],
+  [`year < 1982`, `a.year <= b.year`], [$t."year" < 1982$, $a."year" <= b."year"$],
   [`EXISTS (SELECT * FROM t u WHERE …)`], [$exists u (u in t and …)$],
   [`NOT EXISTS (…)`], [$not exists u (…)$],
 )
@@ -180,11 +181,10 @@ SQL never lets a variable range over "everything". Every variable is tied to a t
 every formula a query can write is safe. Codd's own calculus language, ALPHA, did the same: each tuple
 variable was declared to range over one relation @codd1971.
 
-What yabiir-sql can't write shows up here too. It has no `OR` and no `NOT` on a comparison, and its
-comparisons are `=` and `BETWEEN`. The oldest computer needs $t."value" <= u."value"$, and yabiir-sql
-can't say it. Codd's theorem assumes both languages have the same comparisons, and yabiir-sql has
-fewer than the calculus. The variables, ∃, ¬∃ and ∧ are all there; the comparisons are what's
-missing.
+Codd's theorem assumes both languages have the same comparisons. yabiir-sql has `=`, `<>`, `<`, `<=`,
+`>`, `>=` and `BETWEEN`, and `AND`, `OR` and `NOT` to combine them, so every connective of the
+calculus has a word. `NOT` in front of a comparison turns into the opposite comparison, so
+`NOT year = 1982` is planned as `year <> 1982`.
 
 == For all, three ways
 
@@ -214,6 +214,10 @@ wanted empty
 NOT EXISTS, once per row     11  apple, atari, commodore, sinclair
 NOT EXISTS, planned          11  apple, atari, commodore, sinclair
 DIVIDE BY                    11  apple, atari, commodore, sinclair
+
+oldest
+NOT EXISTS, once per row    132  apple-ii, pet
+NOT EXISTS, planned          77  apple-ii, pet
 ```]
 
 - *Once per row* is the formula read literally, as @ch-division runs it: for each `c`, every `w`, and
@@ -227,6 +231,18 @@ All three agree, and with `wanted` empty they agree that every maker qualifies. 
 range is true. That's why Codd's reduction ranges a universally quantified variable over its whole
 universe and not only its relation, as step 3 above says. It's also why division by an empty relation
 returns everything.
+
+The last two lines are the oldest computer from the start of the chapter, now in SQL. The ∀ becomes
+¬∃¬ the same way: "no computer `u` fails $t."year" <= u."year"$":
+
+```sql
+SELECT t.key FROM computers t WHERE NOT EXISTS
+  (SELECT * FROM computers u WHERE NOT t.year <= u.year)
+```
+
+There are two oldest, from 1977. The subquery compares `t.year` with `<`, not `=`, so there's no set
+to build and no key to look up. The planner can only remember the answer for each value of `t.year`:
+six years, eleven computers each, and the eleven of `t`, 77 records against 132.
 
 The 275 and the 13 are the gap Codd described. A user who writes the formula has said what they want.
 The plan a system chooses for it decides what it costs. The calculus left the system free to choose,
@@ -260,15 +276,10 @@ That's the difference: the calculus states the answer, and the algebra computes 
    depending only on the plan.],
 )
 
-#todo(
-  [`OR`, `NOT` on a comparison, and `<`, so that yabiir-sql can write every formula of this chapter,
-   the oldest computer included.],
-)
-
 // chapter-status:begin
 // stage: research-done
-// revision: 3
-// body: 1cdfc71e92ef
+// revision: 4
+// body: e51e93c9cfa6
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r1 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

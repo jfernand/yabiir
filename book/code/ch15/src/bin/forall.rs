@@ -3,6 +3,7 @@
 //! with every subquery run once per row, as the planner of Chapter 14 runs
 //! it, and as Codd's reduction would, with the ∀ a division (`DIVIDE BY`).
 //! Then the same with `wanted` empty. Reports the answer and the records read.
+//! Last, the oldest computers, as the formula ∀u (t.year <= u.year) says it.
 //!
 //! usage: forall <empty-dir>
 
@@ -12,6 +13,8 @@ use yabiir_sql::catalog::{Database, JoinMethod, Outcome, parse};
 const NOT_EXISTS: &str = "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS \
     (SELECT * FROM wanted w WHERE NOT EXISTS \
     (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))";
+const OLDEST: &str = "SELECT t.key FROM computers t WHERE NOT EXISTS \
+    (SELECT * FROM computers u WHERE NOT t.year <= u.year)";
 const DIVIDE: &str = "SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted";
 
 const COMPUTERS: [(&str, &str, i64); 11] = [
@@ -32,14 +35,11 @@ fn run(db: &Database, text: &str) -> Outcome {
     db.run(&parse(text).unwrap()).unwrap()
 }
 
-fn report(store: &Engine) {
+fn report(store: &Engine, queries: &[(&str, bool, &str)]) {
     let per_row = Database::open(store).unwrap().with_join(JoinMethod::Product);
     let planned = Database::open(store).unwrap();
-    for (how, db, text) in [
-        ("NOT EXISTS, once per row", &per_row, NOT_EXISTS),
-        ("NOT EXISTS, planned", &planned, NOT_EXISTS),
-        ("DIVIDE BY", &planned, DIVIDE),
-    ] {
+    for &(how, as_written, text) in queries {
+        let db = if as_written { &per_row } else { &planned };
         let Outcome::Rows(found) = run(db, text) else { unreachable!() };
         let mut answer: Vec<String> =
             found.rows.iter().map(|row| row[0].to_string()).collect();
@@ -62,11 +62,19 @@ fn main() {
     run(&db, "INSERT INTO wanted VALUES ('last', 1985)");
     println!("wanted = 1977, 1985");
     println!("{:<26} {:>4}  answer", "", "read");
-    report(&store);
+    let division = [
+        ("NOT EXISTS, once per row", true, NOT_EXISTS),
+        ("NOT EXISTS, planned", false, NOT_EXISTS),
+        ("DIVIDE BY", false, DIVIDE),
+    ];
+    report(&store, &division);
     run(&db, "DELETE FROM wanted WHERE key = 'first'");
     run(&db, "DELETE FROM wanted WHERE key = 'last'");
     println!();
     println!("wanted empty");
-    report(&store);
+    report(&store, &division);
+    println!();
+    println!("oldest");
+    report(&store, &[("NOT EXISTS, once per row", true, OLDEST), ("NOT EXISTS, planned", false, OLDEST)]);
     store.close().unwrap();
 }

@@ -209,8 +209,9 @@ store:
 That's System R's way: estimate what each method costs and choose the cheaper @selinger1979. Its
 estimates came from statistics, and counted pages read as well as rows. yabiir-sql's count rows,
 with fixed weights for a `get` and a sort, and they're rough: in the measurements below, a merge that
-sorts is a little faster than the lookup the planner would pick. The planner also ignores a test that
-goes below the join, and counts the whole table even when one row will pass.
+sorts is a little faster than the lookup the planner would pick. For two tables the planner also
+ignores a test that goes below the join, and counts the whole table even when one row will pass. The
+planner for three tables or more, below, takes such tests into account.
 
 == Tests below the join
 
@@ -257,6 +258,62 @@ more for the one that passed. This is _pushing down_ a selection, the oldest rew
 becomes a `get` or a range, as in @ch-sql, and goes first. Any other tests on the same table move down
 too, each a `Filter` over what the first one reads. A test on a table a lookup reads by key stays
 above, because the lookup never runs the leaf's plan.
+
+== Three tables or more
+
+A join of three tables is two joins: two of the tables, then the third with the rows of those two.
+Which two go first is up to the planner, and the order in `FROM` says nothing about it. This query
+names `consoles` first:
+
+#output(title: "$ sql DIR \"SELECT consoles.key, consoles.year, makers.since FROM consoles, computers, makers WHERE consoles.key = computers.key AND computers.maker = makers.key\" --sorted", size: 6.8pt)[```
+plan:
+  Project consoles.key, consoles.year, makers.since
+    Order computers, consoles, makers (cheapest, at an estimated cost of 20)
+      Join computers.maker = makers.key (lookup)
+        Join computers.key = consoles.key (lookup)
+          From computers (table 1)
+            FullScan (scan: the table's keys)
+          From consoles (table 2)
+            Get computers.key (get: one lookup per row)
+        From makers (table 3)
+          Get computers.maker (get: one lookup per row)
+ consoles.key | consoles.year | makers.since
+--------------+---------------+--------------
+ c64          | 1990          | 1954
+(1 row)
+rows visited: 6
+```]
+
+The plan starts from `computers`, the smaller of the two tables joined on their keys. It reads the
+four computers, finds the one console with the same key, and then that computer's maker: 6 records.
+In the order written it would scan the 13 consoles and look each one up in `computers`, for 15. The
+nested folds read 273. In a hashed store the order is the same, and it reads 28, because the scan of
+`computers` is a fold over the whole store.
+
+The plan is _left-deep_: each step joins one more table to the rows so far, so a plan is an order of
+the tables. `n` tables have `n!` orders. System R found the best by building up: the best plan for
+every pair of tables, then for every set of three from the best for its pairs, and so on, each set's
+best plan made from the best plan for the set without one of its tables, plus a step for that table
+@selinger1979. yabiir-sql does the same. A step is a lookup when the equality names the new table's
+key. Otherwise it's a hash join, whose hash table takes the smaller side: the new table, or the rows
+so far. A merge isn't tried, because the rows so far are in no key order and would have to be
+sorted first. When the new table is joined on its key a merge could still cost less, and a planner
+with merges would weigh that too. A table with no equality to the tables before it is a
+product, and, as in System R, an order with fewer products wins whatever its cost, since the planner
+can't tell how badly a product's rows will multiply.
+
+The cost of an order is the records it reads, a `get` counted as two as above, plus the rows put in
+hash tables and the rows looked up in them. That needs, for each step, how many rows it passes on,
+and here the planner guesses as System R did. An equality with a key on one side keeps at most one
+row of that side for each row of the other. Any other equality keeps, of all the pairs, one in as
+many as the larger table has rows. A test against a literal keeps one row when it names the key, a tenth of the table for
+another `=`, and a third for anything else, System R's guesses for an attribute with no index. The
+estimate of 20 assumes every computer has a console with the same key, as nothing tells the planner
+otherwise: four computers, four `get`s of consoles and four of makers, each counted as two.
+
+Joining `a` and then `b` with a hash join costs the same as `b` and then `a`, so ties are common, and
+a tie goes to the order nearer the one in `FROM`. `--join` still names how two tables are joined;
+with three or more, any `--join` gives the nested folds.
 
 == What they cost
 
@@ -313,10 +370,9 @@ That's a join: σ over ×, computed without building ×.
   [In a sorted store the planner picks the method that reads fewer records, from row counts the
    keydir gives exactly, without reading a record.],
   [A test on one table moves below the product, into that table's leaf.],
+  [Three tables or more join in a left-deep order: for each set of tables, the cheapest plan built
+   from the best for its subsets, as in System R.],
   [Measured: at 1,000 rows on each side, about 2,000 records read against a million for the
    product, and the joins grow linearly.],
 )
 
-#todo(
-  [Joins of three or more tables, and choosing their order.],
-)

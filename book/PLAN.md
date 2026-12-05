@@ -206,6 +206,13 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
 
 ### D5. Integrity constraints — foreign keys
 
+  Later (2026-12-05): three tables or more are joined in a left-deep order chosen by System R's
+  dynamic programming over subsets. Each step is a lookup (equality on the new table's key) or a
+  hash join (smaller side built), or a product with no equality; fewer products always win. Cost =
+  records read (a get as two) + rows hashed + rows probed; row estimates use System R's guesses
+  (key test 1 row, other = a tenth, else a third; non-key equality 1/larger table). No merge steps
+  and no bushy trees. `--join` still applies only to two tables; with it, three or more are nested
+  folds.
 - **Domains** (step 4) and the **primary key** (D1) are enforced from Chapter 4, where they arrive; `UPDATE`
   checks domains too (D3).
 - **Foreign keys** (*referential integrity*, Codd): `computers.maker` must name a key of `makers`;

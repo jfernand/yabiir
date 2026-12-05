@@ -1352,6 +1352,223 @@ impl<'a> Database<'a> {
             )
     }
 
+    /// The order in which to join three or more tables, and how each joins
+    /// the rows before it: the cheapest left-deep order by estimated records
+    /// read, found as System R found it @selinger1979, by building the best
+    /// plan for every set of tables from the best plans for its subsets. A
+    /// table joined without an equality to the tables before it is a
+    /// product, and an order with fewer of them always wins. The equalities
+    /// the steps compute are taken out of `filters`.
+    fn choose_order(&self, leaves: &[Leaf], filters: &mut Vec<Filter>) -> Chain {
+        let n = leaves.len();
+        let mut offsets = Vec::new();
+        let mut width = 0;
+        for leaf in leaves {
+            offsets.push(width);
+            width += leaf
+                .table
+                .schema
+                .columns
+                .len();
+        }
+        let leaf_of = |i: usize| {
+            offsets
+                .iter()
+                .rposition(|&o| o <= i)
+                .expect("offsets start at 0")
+        };
+        // Rows in each table, and how many pass its tests against literals:
+        // one for the key, a tenth for another `=`, a third for anything
+        // else, the guesses of System R for an attribute without an index.
+        let base: Vec<f64> = leaves
+            .iter()
+            .map(|leaf| self.rows(leaf) as f64)
+            .collect();
+        let mut est = base.clone();
+        let mut keyed = vec![false; n];
+        for filter in filters.iter() {
+            let Filter::Compare(i, Check::Literal(test)) = filter else {
+                continue;
+            };
+            if *i >= width {
+                continue;
+            }
+            let l = leaf_of(*i);
+            match test {
+                Test::Equals(_) if *i == offsets[l] => keyed[l] = true,
+                Test::Equals(_) => est[l] *= 0.1,
+                _ => est[l] /= 3.0,
+            }
+        }
+        let sorted = self
+            .store
+            .key_order()
+            == KeyOrder::Sorted;
+        let every = self
+            .store
+            .count(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+            as f64;
+        // What reading a table once costs: a `get` for a key, the table's
+        // range in a sorted store, and every record in a hashed one.
+        let read: Vec<f64> = (0..n)
+            .map(|l| {
+                if keyed[l] {
+                    GET_COST
+                } else if sorted {
+                    base[l]
+                } else {
+                    every
+                }
+            })
+            .collect();
+        for l in 0..n {
+            if keyed[l] {
+                est[l] = est[l].min(1.0);
+            }
+        }
+        // The equalities between two tables: the filter, and its attributes.
+        let edges: Vec<(usize, usize, usize)> = filters
+            .iter()
+            .enumerate()
+            .filter_map(|(f, filter)| match filter {
+                Filter::Compare(i, Check::Attribute(j))
+                    if *i < width && *j < width && leaf_of(*i) != leaf_of(*j) =>
+                {
+                    Some((f, *i, *j))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut best: Vec<Option<Partial>> = vec![None; 1 << n];
+        for l in 0..n {
+            best[1 << l] = Some(Partial {
+                products: 0,
+                cost: read[l],
+                rows: est[l],
+                first: l,
+                steps: Vec::new(),
+                used: Vec::new(),
+            });
+        }
+        for mask in 1usize..(1 << n) {
+            if mask.count_ones() < 2 {
+                continue;
+            }
+            for t in (0..n).filter(|t| mask & (1 << t) != 0) {
+                let before = mask & !(1 << t);
+                let Some(p) = &best[before] else {
+                    continue;
+                };
+                // Each equality between table t and the tables before it,
+                // as (filter, attribute before, attribute of t).
+                let here: Vec<(usize, usize, usize)> = edges
+                    .iter()
+                    .filter_map(|&(f, i, j)| {
+                        let (li, lj) = (leaf_of(i), leaf_of(j));
+                        if lj == t && before & (1 << li) != 0 {
+                            Some((f, i, j))
+                        } else if li == t && before & (1 << lj) != 0 {
+                            Some((f, j, i))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut next = p.clone();
+                if here.is_empty() {
+                    // Each row so far with each row of t, read once.
+                    next.products += 1;
+                    next.cost += read[t];
+                    next.rows *= est[t];
+                    next.steps
+                        .push(Step {
+                            leaf: t,
+                            how: How::Product,
+                        });
+                } else {
+                    // The rows an equality keeps: each row on one side meets
+                    // at most one when the other side's attribute is a key,
+                    // and otherwise System R's guess, one over the larger
+                    // table.
+                    let rows = |(_, a, b): (usize, usize, usize)| {
+                        let u = leaf_of(a);
+                        if b == offsets[t] {
+                            p.rows * est[t] / base[t].max(1.0)
+                        } else if a == offsets[u] {
+                            est[t] * p.rows / base[u].max(1.0)
+                        } else {
+                            p.rows * est[t] / base[u].max(base[t]).max(1.0)
+                        }
+                    };
+                    let lookup = here
+                        .iter()
+                        .find(|(_, _, b)| *b == offsets[t])
+                        .map(|&e| (p.rows * GET_COST, e));
+                    let e = here[0];
+                    // A hash join reads the table, puts the smaller side in
+                    // the hash table and looks up each row of the larger.
+                    let build_leaf = est[t] <= p.rows;
+                    let hash = read[t] + est[t].min(p.rows) + est[t].max(p.rows);
+                    let (cost, e, how) = match lookup {
+                        Some((cost, e)) if cost <= hash => {
+                            (cost, e, How::Lookup { outer: e.1 })
+                        }
+                        _ => (
+                            hash,
+                            e,
+                            How::Hash {
+                                outer: e.1,
+                                own: e.2,
+                                build_leaf,
+                            },
+                        ),
+                    };
+                    next.cost += cost;
+                    next.rows = rows(e);
+                    next.used
+                        .push(e.0);
+                    next.steps
+                        .push(Step { leaf: t, how });
+                }
+                // A tie goes to the order nearer the one in FROM.
+                let better = match &best[mask] {
+                    None => true,
+                    Some(b) => {
+                        let tie = (next.cost - b.cost).abs() <= 1e-9 * b.cost.max(1.0);
+                        next.products < b.products
+                            || (next.products == b.products
+                                && if tie {
+                                    next.order() < b.order()
+                                } else {
+                                    next.cost < b.cost
+                                })
+                    }
+                };
+                if better {
+                    best[mask] = Some(next);
+                }
+            }
+        }
+        let full = best[(1 << n) - 1]
+            .take()
+            .expect("every set of tables has a plan");
+        let mut used = full.used;
+        used.sort_unstable();
+        for f in used
+            .into_iter()
+            .rev()
+        {
+            filters.remove(f);
+        }
+        Chain {
+            first: full.first,
+            steps: full.steps,
+            cost: full
+                .cost
+                .round() as usize,
+        }
+    }
+
     fn full_scan(&self) -> &'static str {
         match self
             .store
@@ -1465,13 +1682,29 @@ impl<'a> Database<'a> {
             }
             None => Join::Nested,
         };
-        self.push_down(&mut leaves, &mut filters, join)?;
+        // Three tables or more: an order, and how each one joins the rows
+        // before it.
+        let chain = (leaves.len() >= 3 && self.join.is_none())
+            .then(|| self.choose_order(&leaves, &mut filters));
+        // A table read by key keeps its tests above the join.
+        let skip: Vec<usize> = match (&chain, join) {
+            (Some(chain), _) => chain
+                .steps
+                .iter()
+                .filter(|step| matches!(step.how, How::Lookup { .. }))
+                .map(|step| step.leaf)
+                .collect(),
+            (None, Join::Lookup { inner, .. }) => vec![inner],
+            _ => Vec::new(),
+        };
+        self.push_down(&mut leaves, &mut filters, &skip)?;
         Ok(ProductPlan {
             leaves,
             columns,
             outer: outer.to_vec(),
             filters,
             join,
+            chain,
             project,
             distinct: product.distinct,
         })
@@ -1588,13 +1821,13 @@ impl<'a> Database<'a> {
     /// table's leaf, below the product, so the tables after it are read only
     /// for the rows that pass. A test of the key goes first, as the leaf's
     /// condition, where it's a `get` or a range; the others filter what that
-    /// reads. A table a lookup join reads by key keeps its tests above the
-    /// join.
+    /// reads. A table a lookup join reads by key, one of `skip`, keeps its
+    /// tests above the join.
     fn push_down(
         &self,
         leaves: &mut [Leaf],
         filters: &mut Vec<Filter>,
-        join: Join,
+        skip: &[usize],
     ) -> Result<(), Error> {
         if leaves.len() < 2 || self.join == Some(JoinMethod::Product) {
             return Ok(());
@@ -1611,7 +1844,7 @@ impl<'a> Database<'a> {
                 .len();
             let range = offset..offset + width;
             offset += width;
-            if matches!(join, Join::Lookup { inner, .. } if inner == l) {
+            if skip.contains(&l) {
                 continue;
             }
             let mine = |f: &Filter| matches!(f, Filter::Compare(i, Check::Literal(_)) if range.contains(i));
@@ -1929,6 +2162,134 @@ impl<'a> Database<'a> {
         Ok((rows, visited))
     }
 
+    /// Three or more tables, joined in the chain's order: the first table,
+    /// then each next one with the rows so far. The rows are put back with
+    /// the tables in `FROM` order at the end.
+    fn run_chain(&self, plan: &ProductPlan) -> Result<(Vec<Vec<Datum>>, usize), Error> {
+        let chain = plan
+            .chain
+            .as_ref()
+            .expect("a chain");
+        let found = self.run_leaf(&plan.leaves[chain.first])?;
+        let mut visited = found.visited;
+        let mut rows = found.rows;
+        let span = |l: usize| {
+            let offset = plan.offset(l);
+            offset
+                ..offset
+                    + plan.leaves[l]
+                        .table
+                        .schema
+                        .columns
+                        .len()
+        };
+        // Where each attribute of the rows so far is in the product.
+        let mut layout: Vec<usize> = span(chain.first).collect();
+        for step in &chain.steps {
+            let leaf = &plan.leaves[step.leaf];
+            let at = |layout: &[usize], i: usize| {
+                layout
+                    .iter()
+                    .position(|&g| g == i)
+                    .expect("joined before")
+            };
+            let mut next = Vec::new();
+            match step.how {
+                How::Product => {
+                    let inner = self.run_leaf(leaf)?;
+                    visited += inner.visited;
+                    for row in &rows {
+                        for r in &inner.rows {
+                            next.push([row.clone(), r.clone()].concat());
+                        }
+                    }
+                }
+                How::Lookup { outer } => {
+                    let pos = at(&layout, outer);
+                    for row in &rows {
+                        let Datum::Text(key) = &row[pos] else {
+                            unreachable!("a key is text");
+                        };
+                        let matched = table::execute_in(
+                            &Plan::Get(key.clone()),
+                            &leaf
+                                .table
+                                .schema,
+                            self.extent(&leaf.table),
+                        )?;
+                        visited += matched.visited;
+                        for m in matched.rows {
+                            next.push([row.clone(), m].concat());
+                        }
+                    }
+                }
+                How::Hash {
+                    outer,
+                    own,
+                    build_leaf,
+                } => {
+                    let inner = self.run_leaf(leaf)?;
+                    visited += inner.visited;
+                    let pos = at(&layout, outer);
+                    let mine = own - plan.offset(step.leaf);
+                    let mut table: std::collections::HashMap<&Datum, Vec<&Vec<Datum>>> =
+                        std::collections::HashMap::new();
+                    if build_leaf {
+                        for r in &inner.rows {
+                            table
+                                .entry(&r[mine])
+                                .or_default()
+                                .push(r);
+                        }
+                        for row in &rows {
+                            for r in table
+                                .get(&row[pos])
+                                .into_iter()
+                                .flatten()
+                            {
+                                next.push([row.clone(), (*r).clone()].concat());
+                            }
+                        }
+                    } else {
+                        for row in &rows {
+                            table
+                                .entry(&row[pos])
+                                .or_default()
+                                .push(row);
+                        }
+                        for r in &inner.rows {
+                            for row in table
+                                .get(&r[mine])
+                                .into_iter()
+                                .flatten()
+                            {
+                                next.push([(*row).clone(), r.clone()].concat());
+                            }
+                        }
+                    }
+                }
+            }
+            rows = next;
+            layout.extend(span(step.leaf));
+        }
+        let mut from = vec![0; layout.len()];
+        for (k, &g) in layout
+            .iter()
+            .enumerate()
+        {
+            from[g] = k;
+        }
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                from.iter()
+                    .map(|&k| row[k].clone())
+                    .collect()
+            })
+            .collect();
+        Ok((rows, visited))
+    }
+
     /// For each row of the outer table, a `get` of the key it names in the
     /// inner one. Rows come out with the tables in `FROM` order.
     fn run_lookup(
@@ -2217,6 +2578,12 @@ impl<'a> Database<'a> {
         memo: &Memo,
     ) -> Result<Rows, Error> {
         let (mut rows, mut visited) = match plan.join {
+            _ if plan
+                .chain
+                .is_some() =>
+            {
+                self.run_chain(plan)?
+            }
             Join::Nested => self.run_nested(plan)?,
             Join::Lookup {
                 inner,
@@ -3083,8 +3450,68 @@ pub struct ProductPlan {
     outer: Vec<(String, Domain)>,
     filters: Vec<Filter>,
     join: Join,
+    /// Three tables or more, without a forced join: the order they're
+    /// joined in. `join` is then `Nested` and unused.
+    chain: Option<Chain>,
     project: Option<Vec<usize>>,
     distinct: bool,
+}
+
+/// A join of three or more tables, in a left-deep order: the first table,
+/// then each step joins one more to the rows before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Chain {
+    first: usize,
+    steps: Vec<Step>,
+    /// The estimated records read, rounded.
+    cost: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Step {
+    leaf: usize,
+    how: How,
+}
+
+/// How one step of a chain joins its table to the rows before it.
+/// Attributes are numbered as in the product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// No equality with the tables before: each row with each.
+    Product,
+    /// A `get` of the table's key, named by attribute `outer`.
+    Lookup { outer: usize },
+    /// `outer` = `own`, with the table into a hash table, or with the rows so
+    /// far.
+    Hash {
+        outer: usize,
+        own: usize,
+        build_leaf: bool,
+    },
+}
+
+/// The best plan found for a set of tables, while a chain is chosen.
+#[derive(Debug, Clone)]
+struct Partial {
+    products: usize,
+    cost: f64,
+    rows: f64,
+    first: usize,
+    steps: Vec<Step>,
+    /// The filters its steps compute.
+    used: Vec<usize>,
+}
+
+impl Partial {
+    fn order(&self) -> Vec<usize> {
+        std::iter::once(self.first)
+            .chain(
+                self.steps
+                    .iter()
+                    .map(|s| s.leaf),
+            )
+            .collect()
+    }
 }
 
 /// How a product computes its rows. `Lookup` and `Merge` compute only the
@@ -3571,11 +3998,109 @@ impl ProductPlan {
         tests.join(" AND ")
     }
 
+    /// The first `k` steps of a chain: the last of them on top, the steps
+    /// before it and its table below.
+    fn explain_chain(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        depth: usize,
+        chain: &Chain,
+        k: usize,
+    ) -> fmt::Result {
+        let line = |f: &mut fmt::Formatter<'_>, depth: usize, text: String| {
+            writeln!(f, "{}{text}", "  ".repeat(depth))
+        };
+        if k == 0 {
+            return self.leaves[chain.first].explain(f, depth);
+        }
+        let step = chain.steps[k - 1];
+        let leaf = &self.leaves[step.leaf];
+        let name = |i: usize| {
+            self.columns[i]
+                .0
+                .as_str()
+        };
+        match step.how {
+            How::Product => line(
+                f,
+                depth,
+                format!("Product (each row so far with each row of {})", leaf.name()),
+            )?,
+            How::Lookup { outer } => line(
+                f,
+                depth,
+                format!(
+                    "Join {} = {} (lookup)",
+                    name(outer),
+                    name(self.offset(step.leaf))
+                ),
+            )?,
+            How::Hash {
+                outer,
+                own,
+                build_leaf,
+            } => line(
+                f,
+                depth,
+                format!(
+                    "Join {} = {} (hash: {} into a hash table)",
+                    name(outer),
+                    name(own),
+                    if build_leaf {
+                        leaf.name()
+                    } else {
+                        "the rows so far"
+                    }
+                ),
+            )?,
+        }
+        self.explain_chain(f, depth + 1, chain, k - 1)?;
+        if let How::Lookup { outer } = step.how {
+            let Table {
+                name: table, id, ..
+            } = &leaf.table;
+            let alias = leaf
+                .alias
+                .as_ref()
+                .map(|a| format!(" AS {a}"))
+                .unwrap_or_default();
+            line(f, depth + 1, format!("From {table}{alias} (table {id})"))?;
+            line(
+                f,
+                depth + 2,
+                format!("Get {} (get: one lookup per row)", name(outer)),
+            )
+        } else {
+            leaf.explain(f, depth + 1)
+        }
+    }
+
     /// The rows the tests see: the tables, and how they're combined.
     fn explain_rows(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
         let line = |f: &mut fmt::Formatter<'_>, depth: usize, text: String| {
             writeln!(f, "{}{text}", "  ".repeat(depth))
         };
+        if let Some(chain) = &self.chain {
+            let order: Vec<&str> = std::iter::once(chain.first)
+                .chain(
+                    chain
+                        .steps
+                        .iter()
+                        .map(|s| s.leaf),
+                )
+                .map(|l| self.leaves[l].name())
+                .collect();
+            line(
+                f,
+                depth,
+                format!(
+                    "Order {} (cheapest, at an estimated cost of {})",
+                    order.join(", "),
+                    chain.cost
+                ),
+            )?;
+            return self.explain_chain(f, depth + 1, chain, chain.steps.len());
+        }
         let name = |i: usize| {
             self.columns[i]
                 .0
@@ -4999,6 +5524,110 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Three tables or more, filled for the joins tests.
+    fn fill_chain(db: &Database) {
+        for text in [
+            "CREATE TABLE countries (region TEXT)",
+            "CREATE TABLE makers (country TEXT, since INTEGER)",
+            "CREATE TABLE computers (maker TEXT, year INTEGER)",
+            "CREATE TABLE games (computer TEXT, maker TEXT, year INTEGER)",
+        ] {
+            run(db, text).unwrap();
+        }
+        for (k, r) in [("us", "america"), ("uk", "europe"), ("jp", "asia"), ("de", "europe")] {
+            run(db, &format!("INSERT INTO countries VALUES ('{k}', '{r}')")).unwrap();
+        }
+        let countries = ["us", "uk", "jp", "de", "us", "jp"];
+        for (i, c) in countries
+            .iter()
+            .enumerate()
+        {
+            run(
+                db,
+                &format!("INSERT INTO makers VALUES ('m{i}', '{c}', {})", 1950 + 5 * i),
+            )
+            .unwrap();
+        }
+        for i in 0..20 {
+            run(
+                db,
+                &format!(
+                    "INSERT INTO computers VALUES ('c{i:02}', 'm{}', {})",
+                    i % 6,
+                    1977 + (i * 7) % 10
+                ),
+            )
+            .unwrap();
+        }
+        for i in 0..36 {
+            run(
+                db,
+                &format!(
+                    "INSERT INTO games VALUES ('g{i:02}', 'c{:02}', 'm{}', {})",
+                    (i * 7) % 20,
+                    i % 4,
+                    1980 + (i * 3) % 8
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn three_or_more_tables_join_in_any_order_to_the_same_rows() {
+        let queries = [
+            "SELECT * FROM games, computers, makers WHERE games.computer = computers.key AND computers.maker = makers.key",
+            "SELECT * FROM makers, computers, games WHERE games.computer = computers.key AND computers.maker = makers.key AND games.maker = makers.key",
+            "SELECT games.key, makers.country FROM makers, games, computers WHERE computers.key = games.computer AND makers.key = games.maker",
+            "SELECT games.key FROM games, computers, makers WHERE games.computer = computers.key AND computers.maker = makers.key AND makers.key = 'm1'",
+            "SELECT games.key, computers.year FROM games, computers, makers WHERE games.computer = computers.key AND computers.maker = makers.key AND computers.year > 1980 AND games.year = 1985",
+            "SELECT * FROM computers, makers, countries WHERE computers.maker = makers.key",
+            "SELECT games.key, countries.region FROM countries, games, computers, makers WHERE games.computer = computers.key AND computers.maker = makers.key AND makers.country = countries.key",
+            "SELECT a.key, b.key, c.key FROM computers a, computers b, computers c WHERE a.maker = b.maker AND b.year = c.year AND a.key = 'c01'",
+            "SELECT games.key, computers.key FROM games, computers, makers WHERE games.year = computers.year AND computers.maker = makers.key AND makers.country = 'jp'",
+            "SELECT games.key FROM games, computers, makers WHERE games.computer = computers.key AND computers.maker = makers.key AND (makers.country = 'us' OR games.year < 1982) AND NOT computers.year = 1979",
+            "SELECT key FROM countries WHERE EXISTS (SELECT * FROM games, computers, makers WHERE games.computer = computers.key AND computers.maker = makers.key AND makers.country = countries.key AND games.year = 1985)",
+            "SELECT DISTINCT makers.country FROM makers, computers, games, countries WHERE computers.maker = makers.key AND games.computer = computers.key AND countries.region = 'europe' AND makers.country = countries.key",
+        ];
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            fill_chain(&db);
+            let nested = Database::open(&store)
+                .unwrap()
+                .with_join(JoinMethod::Product);
+            for text in queries {
+                let found = rows(&db, text);
+                assert!(!found.is_empty(), "{text}: no rows to compare");
+                assert_eq!(found, rows(&nested, text), "{order:?}: {text}");
+            }
+            // In a sorted store, starting from games, the biggest table,
+            // costs more than starting from either of the others. In a hashed
+            // one every scan reads the whole store, so one scan, of games,
+            // and then gets cost least.
+            let Statement::Query(q) = parse(queries[0]).unwrap() else {
+                unreachable!()
+            };
+            let plan = db
+                .plan(&q)
+                .unwrap()
+                .to_string();
+            let games_first = plan.contains("Order games, computers, makers");
+            assert_eq!(games_first, order == KeyOrder::Hashed, "{order:?}: {plan}");
+            // With no equality to the others, countries comes last.
+            let Statement::Query(q) = parse(queries[5]).unwrap() else {
+                unreachable!()
+            };
+            let plan = db
+                .plan(&q)
+                .unwrap()
+                .to_string();
+            assert!(plan.contains(", countries ("), "{order:?}: {plan}");
+            assert!(plan.contains("Product (each row so far with each row of countries)"));
         }
     }
 

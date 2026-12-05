@@ -253,6 +253,59 @@ plan:
 (1 row)
 rows visited: 5
 
+$ sql DIR "SELECT consoles.key, consoles.year, makers.since FROM consoles, computers, makers WHERE consoles.key = computers.key AND computers.maker = makers.key" --sorted
+plan:
+  Project consoles.key, consoles.year, makers.since
+    Order computers, consoles, makers (cheapest, at an estimated cost of 20)
+      Join computers.maker = makers.key (lookup)
+        Join computers.key = consoles.key (lookup)
+          From computers (table 1)
+            FullScan (scan: the table's keys)
+          From consoles (table 2)
+            Get computers.key (get: one lookup per row)
+        From makers (table 3)
+          Get computers.maker (get: one lookup per row)
+ consoles.key | consoles.year | makers.since
+--------------+---------------+--------------
+ c64          | 1990          | 1954
+(1 row)
+rows visited: 6
+
+$ sql DIR "SELECT consoles.key, consoles.year, makers.since FROM consoles, computers, makers WHERE consoles.key = computers.key AND computers.maker = makers.key"
+plan:
+  Project consoles.key, consoles.year, makers.since
+    Order computers, consoles, makers (cheapest, at an estimated cost of 42)
+      Join computers.maker = makers.key (lookup)
+        Join computers.key = consoles.key (lookup)
+          From computers (table 1)
+            FullScan (fold: every row of every table)
+          From consoles (table 2)
+            Get computers.key (get: one lookup per row)
+        From makers (table 3)
+          Get computers.maker (get: one lookup per row)
+ consoles.key | consoles.year | makers.since
+--------------+---------------+--------------
+ c64          | 1990          | 1954
+(1 row)
+rows visited: 28
+
+$ sql DIR "SELECT consoles.key, consoles.year, makers.since FROM consoles, computers, makers WHERE consoles.key = computers.key AND computers.maker = makers.key" --sorted --join=product
+plan:
+  Project consoles.key, consoles.year, makers.since
+    Filter consoles.key = computers.key AND computers.maker = makers.key
+      Product (nested folds: each table once per row before it)
+        From consoles (table 2)
+          FullScan (scan: the table's keys)
+        From computers (table 1)
+          FullScan (scan: the table's keys)
+        From makers (table 3)
+          FullScan (scan: the table's keys)
+ consoles.key | consoles.year | makers.since
+--------------+---------------+--------------
+ c64          | 1990          | 1954
+(1 row)
+rows visited: 273
+
 $ join-cost DIR
 SELECT a.key, b.v FROM a, b WHERE a.ref = b.key
 store        n method         read        ms

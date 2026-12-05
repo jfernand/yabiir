@@ -4,7 +4,7 @@
 //! ```text
 //! statement := create | query | insert | insert-select | delete | update
 //! create    := CREATE TABLE name '(' attribute { ',' attribute } ')'
-//! insert-select := INSERT INTO name query
+//! insert-select := INSERT INTO name [( name {, name} )] query
 //! attribute := name TEXT [REFERENCES name] | name INTEGER
 //! query     := select [ (UNION | INTERSECT | EXCEPT | DIVIDE BY) select ]
 //! select    := SELECT [DISTINCT] fields FROM source { ',' source } [WHERE condition]
@@ -74,11 +74,13 @@ pub struct Create {
     pub references: Vec<(String, String)>,
 }
 
-/// `INSERT INTO table query`: relational assignment, all of the query's
-/// answer inserted at once.
+/// `INSERT INTO table [(attributes)] query`: relational assignment, all of
+/// the query's answer inserted at once. The attributes, if given, say which
+/// of the table's each of the query's fills, and name every one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsertSelect {
     pub table: String,
+    pub attributes: Option<Vec<String>>,
     pub query: Query,
 }
 
@@ -240,9 +242,27 @@ fn insert(p: &mut Parser) -> Result<Statement, ParseError> {
     p.expect_word("INSERT")?;
     p.expect_word("INTO")?;
     let table = table::name(p, "a table")?;
+    let mut attributes = None;
+    if *p.peek() == Token::LeftParen {
+        p.advance();
+        let mut names = vec![table::name(p, "an attribute")?];
+        while *p.peek() == Token::Comma {
+            p.advance();
+            names.push(table::name(p, "an attribute")?);
+        }
+        if *p.peek() != Token::RightParen {
+            return Err(p.error("',' or ')'"));
+        }
+        p.advance();
+        if !p.is_word("SELECT") {
+            return Err(p.error("SELECT"));
+        }
+        attributes = Some(names);
+    }
     if p.is_word("SELECT") {
         return Ok(Statement::InsertSelect(InsertSelect {
             table,
+            attributes,
             query: query(p)?,
         }));
     }
@@ -2049,6 +2069,27 @@ impl<'a> Database<'a> {
     pub fn execute(&self, plan: &QueryPlan) -> Result<Rows, Error> {
         match plan {
             QueryPlan::One(node) => self.run_node(node),
+            QueryPlan::Reorder {
+                input,
+                order,
+                names,
+            } => {
+                let found = self.execute(input)?;
+                Ok(Rows {
+                    columns: names.clone(),
+                    visited: found.visited,
+                    rows: found
+                        .rows
+                        .into_iter()
+                        .map(|row| {
+                            order
+                                .iter()
+                                .map(|&i| row[i].clone())
+                                .collect()
+                        })
+                        .collect(),
+                })
+            }
             QueryPlan::Set { op, left, right } => {
                 let left = self.run_side(left)?;
                 let right = self.run_side(right)?;
@@ -2118,13 +2159,56 @@ impl<'a> Database<'a> {
 
     /// Plan an `INSERT … SELECT`: the query's answer has to have the
     /// table's domains, in the table's order. Names don't matter, as for
-    /// the set operators.
+    /// the set operators. With a list of attributes, the answer's are put
+    /// in the table's order first.
     pub fn plan_insert(&self, insert: &InsertSelect) -> Result<(Table, QueryPlan), Error> {
         let table = self.writable(&insert.table)?;
-        let (plan, found) = self.plan_with_attributes(&insert.query)?;
+        let (mut plan, mut found) = self.plan_with_attributes(&insert.query)?;
         let expected = &table
             .schema
             .columns;
+        if let Some(names) = &insert.attributes {
+            let mut order = vec![None; expected.len()];
+            for (i, name) in names
+                .iter()
+                .enumerate()
+            {
+                let j = table
+                    .schema
+                    .index_of(name)?;
+                if order[j]
+                    .replace(i)
+                    .is_some()
+                {
+                    return Err(Error::RepeatedAttribute(name.clone()));
+                }
+            }
+            if found.len() != names.len() {
+                return Err(Error::NotInsertCompatible {
+                    table: table.name,
+                    expected: names.join(", "),
+                    found: describe(&found),
+                });
+            }
+            let order = order
+                .into_iter()
+                .zip(expected)
+                .map(|(i, (name, _))| i.ok_or_else(|| Error::MissingAttribute(name.clone())))
+                .collect::<Result<Vec<usize>, Error>>()?;
+            found = order
+                .iter()
+                .zip(expected)
+                .map(|(&i, (name, _))| (name.clone(), found[i].1))
+                .collect();
+            plan = QueryPlan::Reorder {
+                input: Box::new(plan),
+                order,
+                names: found
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            };
+        }
         if !expected
             .iter()
             .map(|(_, d)| d)
@@ -2795,6 +2879,13 @@ pub enum QueryPlan {
         right: Side,
         split: usize,
     },
+    /// The input's attributes in another order: attribute `i` of a row is
+    /// the input's `order[i]`, under the name `names[i]`.
+    Reorder {
+        input: Box<QueryPlan>,
+        order: Vec<usize>,
+        names: Vec<String>,
+    },
 }
 
 /// Whether the rows of `plan`, over a sorted store, come out in order. The
@@ -2855,6 +2946,16 @@ impl fmt::Display for QueryPlan {
             QueryPlan::Divide { left, right, .. } => {
                 writeln!(f, "Divide (each group of the left side against the right)")?;
                 sides(f, [left, right])
+            }
+            QueryPlan::Reorder { input, names, .. } => {
+                writeln!(f, "Reorder to {} (the table's order)", names.join(", "))?;
+                for line in input
+                    .to_string()
+                    .lines()
+                {
+                    writeln!(f, "  {line}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -4727,6 +4828,68 @@ mod tests {
                     Err(Error::UnknownReference { .. })
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn insert_select_can_name_the_attributes_it_fills() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            fill(&db);
+            run(&db, "CREATE TABLE classics (year INTEGER, maker TEXT)").unwrap();
+            let into =
+                "INSERT INTO classics (key, maker, year) SELECT * FROM computers WHERE year = 1982";
+            let Statement::InsertSelect(insert) = parse(into).unwrap() else {
+                unreachable!()
+            };
+            let (_, plan) = db
+                .plan_insert(&insert)
+                .unwrap();
+            assert!(
+                plan.to_string()
+                    .starts_with("Reorder to key, year, maker (the table's order)\n  ")
+            );
+            assert_eq!(run(&db, into).unwrap(), Outcome::Inserted(1));
+            assert_eq!(rows(&db, "SELECT * FROM classics"), ["c64|1982|commodore"]);
+            // The query's attributes can come in any order the list says.
+            run(
+                &db,
+                "INSERT INTO classics (maker, key, year) SELECT maker, key, year FROM consoles WHERE year = 1983",
+            )
+            .unwrap();
+            assert_eq!(
+                rows(&db, "SELECT * FROM classics"),
+                ["c64|1982|commodore", "nes|1983|nintendo"]
+            );
+            for (text, check) in [
+                (
+                    "INSERT INTO classics (key, maker) SELECT key, maker FROM computers",
+                    (|e| matches!(e, Error::MissingAttribute(a) if a == "year"))
+                        as fn(&Error) -> bool,
+                ),
+                (
+                    "INSERT INTO classics (key, maker, maker) SELECT * FROM computers",
+                    |e| matches!(e, Error::RepeatedAttribute(_)),
+                ),
+                (
+                    "INSERT INTO classics (key, maker, price) SELECT * FROM computers",
+                    |e| matches!(e, Error::NoSuchField(_)),
+                ),
+                (
+                    "INSERT INTO classics (key, maker, year) SELECT key, maker FROM computers",
+                    |e| matches!(e, Error::NotInsertCompatible { .. }),
+                ),
+                (
+                    "INSERT INTO classics (key, year, maker) SELECT * FROM computers",
+                    |e| matches!(e, Error::NotInsertCompatible { .. }),
+                ),
+            ] {
+                let e = run(&db, text).unwrap_err();
+                assert!(check(&e), "{text}: {e}");
+            }
+            assert!(parse("INSERT INTO classics (key, maker, year) VALUES ('a', 'b', 1)").is_err());
         }
     }
 }

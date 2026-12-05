@@ -149,7 +149,9 @@ Not an operator, but π and σ need it to mean anything beyond one value.
 - **Status:** Chapter 9, *INSERT … SELECT*, drafted (2026-12-03). `catalog::Database::insert_rows`
   runs the query to the end, then writes its answer as one batch with an `Absent` check per key, so a
   duplicate refuses every row and a crash leaves all or none (measured, `book/code/ch09/`). The chapter
-  uses `year = 1982`: there's no `<`, only `=` and `BETWEEN`.
+  uses `year = 1982`, written before `<` existed.
+  Later (2026-12-05): `INSERT INTO t (attributes) query`, a `Reorder` node in the plan; the list has to
+  name every attribute, the key too, since there's no NULL or default.
 
 ### 10. Secondary indices
 

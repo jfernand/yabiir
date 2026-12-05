@@ -129,6 +129,17 @@ rows visited: 20
 $ sql DIR "INSERT INTO makers SELECT year, maker FROM computers"
 error: makers has the attributes (key text, since integer), and the query gives (year integer, maker text)
 
+$ sql DIR "INSERT INTO makers (since, key) SELECT year, maker FROM computers WHERE key = 'zx-spectrum'"
+plan:
+  Reorder to key, since (the table's order)
+    From computers (table 1)
+      Project year, maker
+        Get 'zx-spectrum' (get: one lookup)
+inserted 1 row
+
+$ sql DIR "INSERT INTO makers (key) SELECT maker FROM computers"
+error: the list of attributes leaves out since, and there's no NULL to put in it
+
 $ insert-crash DIR
 20 rows copied
                   bytes  cuts  none  some   all

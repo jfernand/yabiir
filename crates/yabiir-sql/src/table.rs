@@ -279,6 +279,9 @@ pub enum Error {
         left: String,
         right: String,
     },
+    /// `INSERT INTO t (attributes) query` whose list leaves out one of the
+    /// table's attributes, which has no NULL to take.
+    MissingAttribute(String),
     /// `IN (subquery)` whose subquery doesn't give exactly one attribute.
     NotOneAttribute(usize),
     /// A foreign key in a domain other than text, which every key is in.
@@ -358,6 +361,10 @@ impl fmt::Display for Error {
                 f,
                 "the right side of DIVIDE BY has the attributes ({right}), which have to be the last \
                  of the left side's, and the left side has ({left})"
+            ),
+            Error::MissingAttribute(name) => write!(
+                f,
+                "the list of attributes leaves out {name}, and there's no NULL to put in it"
             ),
             Error::NotOneAttribute(found) => write!(
                 f,

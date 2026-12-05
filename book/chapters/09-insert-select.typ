@@ -135,7 +135,25 @@ error: makers has the attributes (key text, since integer), and the query gives 
 
 The check compares domains only, so it can't catch the query that gives the right domains in the
 wrong order: two text attributes swapped go in without complaint. SQL behaves the same way, and
-`INSERT INTO t (a, b) SELECT …` exists so that a statement can name the attributes it fills.
+`INSERT INTO t (a, b) SELECT …` exists so that a statement can name the attributes it fills. The list
+says which of the table's attributes each of the query's goes to, and the plan puts them in the table's
+order before the check:
+
+#output(title: "$ sql DIR \"INSERT INTO makers (since, key) SELECT year, maker FROM computers WHERE key = 'zx-spectrum'\"", size: 6.2pt)[```
+plan:
+  Reorder to key, since (the table's order)
+    From computers (table 1)
+      Project year, maker
+        Get 'zx-spectrum' (get: one lookup)
+inserted 1 row
+```]
+
+In SQL the list can leave attributes out, and they get their default or `NULL`. yabiir-sql has
+neither, so the list has to name every attribute, the key too:
+
+#output(title: "$ sql DIR \"INSERT INTO makers (key) SELECT maker FROM computers\"", size: 6.8pt)[```
+error: the list of attributes leaves out since, and there's no NULL to put in it
+```]
 
 == A crash in the middle
 
@@ -172,14 +190,14 @@ have matched, because there was no version to check.]
    see its own rows.],
   [The rows go in as one batch, with an absence check per key: a duplicate refuses all of them, and
    a crash leaves all of them or none.],
-  [The query's attributes match the table's by position and domain, not by name.],
+  [The query's attributes match the table's by position and domain, not by name, unless the statement
+   lists the attributes it fills. Without `NULL`, the list names all of them.],
   [Measured: copying 20 rows row by row, 1,235 of 1,301 crash points leave a partial copy. As one
    statement, none do.],
 )
 
 #todo(
   [Cite where Date defines `INSERT` as relational assignment (chapter and page).],
-  [`INSERT INTO t (attributes) query`, naming the attributes the query fills.],
   [Checking the rows the query read, so a concurrent writer can't change them before the copy goes
    in.],
 )

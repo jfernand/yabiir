@@ -257,7 +257,11 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   non-SQL `DIVIDE BY` between two queries (sort, then one pass over the groups). Measured in
   `book/code/ch13/`: at 366 rows, 368 records for `DIVIDE BY` against 269,010 for the double
   `NOT EXISTS`. `[NOT] IN (subquery)` (2026-12-05) is `[NOT] EXISTS` with the equality added, so
-  Chapter 14's planner takes it too; `IN (literals)` is `OR`. No subquery in `FROM`.
+  Chapter 14's planner takes it too; `IN (literals)` is `OR`. A subquery in `FROM` (2026-12-05):
+  `(query) [AS] name`, planned on its own (not correlated, no LATERAL), attributes named without the
+  table prefix (repeats refused, no column-alias list). Its rows have no key, so no `get` reads it, no
+  push-down into it, and it's never taken as key-ordered; its row count for costs is a guess from its
+  tables' counts. The algebra's ÷ runs as written in Chapter 13 (41 records).
 - **Then:** Chapter 14, *Semi-joins and Anti-joins*, drafted (2026-12-04). An `EXISTS` whose only
   tests on the rows around it are equalities runs as a lookup (the subquery's key) or once into a hash
   set; anything else still runs per row. `--join=product` turns it off, and Chapter 13's programs are

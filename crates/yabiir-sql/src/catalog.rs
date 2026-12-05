@@ -101,8 +101,11 @@ pub struct From {
 /// One table of a `FROM` list, and the name the query gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
+    /// The table's name, or for a subquery the name it's given.
     pub table: String,
     pub alias: Option<String>,
+    /// `(query) [AS] name`: a table computed by a query.
+    pub query: Option<Box<Query>>,
 }
 
 /// A test in the `WHERE` of a product: against a literal, or against
@@ -589,6 +592,9 @@ fn term(p: &mut Parser) -> Result<Term, ParseError> {
         && sources[0]
             .alias
             .is_none()
+        && sources[0]
+            .query
+            .is_none()
         && match &fields {
             Fields::All => true,
             Fields::Named(names) => !names
@@ -636,8 +642,28 @@ fn one(sources: Vec<Source>, distinct: bool, fields: Fields, condition: Option<C
     }
 }
 
-/// `name [[AS] alias]`.
+/// `name [[AS] alias]`, or `(query) [AS] name`.
 fn source(p: &mut Parser) -> Result<Source, ParseError> {
+    if *p.peek() == Token::LeftParen {
+        p.advance();
+        if !p.is_word("SELECT") {
+            return Err(p.error("SELECT"));
+        }
+        let inner = query(p)?;
+        if *p.peek() != Token::RightParen {
+            return Err(p.error("')'"));
+        }
+        p.advance();
+        if p.is_word("AS") {
+            p.advance();
+        }
+        let name = table::name(p, "a name for the subquery")?.to_ascii_lowercase();
+        return Ok(Source {
+            table: name,
+            alias: None,
+            query: Some(Box::new(inner)),
+        });
+    }
     let table = table::name(p, "a table")?;
     let alias = if p.is_word("AS") {
         p.advance();
@@ -650,7 +676,11 @@ fn source(p: &mut Parser) -> Result<Source, ParseError> {
     } else {
         table::name(p, "").ok()
     };
-    Ok(Source { table, alias })
+    Ok(Source {
+        table,
+        alias,
+        query: None,
+    })
 }
 
 /// `field op (literal | field) | field [NOT] BETWEEN literal AND literal`.
@@ -1248,7 +1278,10 @@ impl<'a> Database<'a> {
             return Ok(Join::Nested);
         }
         let (a, b) = (*i.min(j), *i.max(j));
-        let (a_is_key, b_is_key) = (a == 0, b == width);
+        let (a_is_key, b_is_key) = (
+            a == 0 && leaves[0].stored(),
+            b == width && leaves[1].stored(),
+        );
         let sorted = self
             .store
             .key_order()
@@ -1334,6 +1367,9 @@ impl<'a> Database<'a> {
     /// How many rows `leaf` gives: one for a `get`, else every row of its
     /// table, counted in the keydir without reading a record.
     fn rows(&self, leaf: &Leaf) -> usize {
+        if let Some(plan) = &leaf.derived {
+            return self.estimate(plan);
+        }
         if let Plan::Get(_) = leaf.plan {
             return 1;
         }
@@ -1395,7 +1431,7 @@ impl<'a> Database<'a> {
             }
             let l = leaf_of(*i);
             match test {
-                Test::Equals(_) if *i == offsets[l] => keyed[l] = true,
+                Test::Equals(_) if *i == offsets[l] && leaves[l].stored() => keyed[l] = true,
                 Test::Equals(_) => est[l] *= 0.1,
                 _ => est[l] /= 3.0,
             }
@@ -1414,7 +1450,7 @@ impl<'a> Database<'a> {
             .map(|l| {
                 if keyed[l] {
                     GET_COST
-                } else if sorted {
+                } else if sorted || !leaves[l].stored() {
                     base[l]
                 } else {
                     every
@@ -1490,11 +1526,15 @@ impl<'a> Database<'a> {
                     // at most one when the other side's attribute is a key,
                     // and otherwise System R's guess, one over the larger
                     // table.
+                    let key = |i: usize| {
+                        let l = leaf_of(i);
+                        i == offsets[l] && leaves[l].stored()
+                    };
                     let rows = |(_, a, b): (usize, usize, usize)| {
                         let u = leaf_of(a);
-                        if b == offsets[t] {
+                        if key(b) {
                             p.rows * est[t] / base[t].max(1.0)
-                        } else if a == offsets[u] {
+                        } else if key(a) {
                             est[t] * p.rows / base[u].max(1.0)
                         } else {
                             p.rows * est[t] / base[u].max(base[t]).max(1.0)
@@ -1502,7 +1542,7 @@ impl<'a> Database<'a> {
                     };
                     let lookup = here
                         .iter()
-                        .find(|(_, _, b)| *b == offsets[t])
+                        .find(|(_, _, b)| key(*b))
                         .map(|&e| (p.rows * GET_COST, e));
                     let e = here[0];
                     // A hash join reads the table, puts the smaller side in
@@ -1569,6 +1609,66 @@ impl<'a> Database<'a> {
         }
     }
 
+    /// A subquery in `FROM`, named `name`: planned on its own, with no
+    /// attributes of the query around it. Its attributes are the
+    /// subquery's, without the table in front, and have to differ.
+    fn derived(&self, name: &str, query: &Query) -> Result<Leaf, Error> {
+        let (plan, attributes) = self.plan_with_attributes(query)?;
+        let mut columns: Vec<(String, Domain)> = Vec::new();
+        for (attribute, domain) in attributes {
+            let bare = attribute
+                .rsplit('.')
+                .next()
+                .unwrap_or(&attribute)
+                .to_string();
+            if columns
+                .iter()
+                .any(|(c, _)| *c == bare)
+            {
+                return Err(Error::RepeatedAttribute(bare));
+            }
+            columns.push((bare, domain));
+        }
+        Ok(Leaf {
+            table: Table {
+                name: name.to_string(),
+                id: -1,
+                schema: Schema { columns },
+                references: Vec::new(),
+                cascade: Vec::new(),
+            },
+            alias: None,
+            plan: Plan::FullScan,
+            full_scan: "",
+            derived: Some(Box::new(plan)),
+        })
+    }
+
+    /// A guess at how many rows a query gives, without running it: a
+    /// table's count, a product of counts, both sides of a union, the left
+    /// side of the others.
+    fn estimate(&self, plan: &QueryPlan) -> usize {
+        match plan {
+            QueryPlan::One(Node::Leaf(leaf)) => self.rows(leaf),
+            QueryPlan::One(Node::Product(product)) => product
+                .leaves
+                .iter()
+                .map(|leaf| self.rows(leaf))
+                .fold(1usize, usize::saturating_mul),
+            QueryPlan::Set {
+                op: SetOp::Union | SetOp::UnionAll,
+                left,
+                right,
+            } => self
+                .estimate(&left.plan)
+                .saturating_add(self.estimate(&right.plan)),
+            QueryPlan::Set { left, .. } | QueryPlan::Divide { left, .. } => {
+                self.estimate(&left.plan)
+            }
+            QueryPlan::Reorder { input, .. } => self.estimate(input),
+        }
+    }
+
     fn full_scan(&self) -> &'static str {
         match self
             .store
@@ -1592,6 +1692,7 @@ impl<'a> Database<'a> {
             alias: None,
             plan,
             full_scan: self.full_scan(),
+            derived: None,
         })
     }
 
@@ -1602,6 +1703,24 @@ impl<'a> Database<'a> {
         let mut leaves: Vec<Leaf> = Vec::new();
         let mut columns: Vec<(String, Domain)> = Vec::new();
         for source in &product.sources {
+            if let Some(query) = &source.query {
+                let leaf = self.derived(&source.table, query)?;
+                if leaves
+                    .iter()
+                    .any(|l| l.name() == leaf.name())
+                {
+                    return Err(Error::RepeatedSource(leaf.table.name));
+                }
+                for (attribute, domain) in &leaf
+                    .table
+                    .schema
+                    .columns
+                {
+                    columns.push((format!("{}.{attribute}", leaf.name()), *domain));
+                }
+                leaves.push(leaf);
+                continue;
+            }
             let table = self.table(&source.table)?;
             let name = source
                 .alias
@@ -1639,11 +1758,13 @@ impl<'a> Database<'a> {
                 table,
                 plan,
                 full_scan: self.full_scan(),
+                derived: None,
             });
         }
         // Rows come out in key order: a merge semi-join can follow them.
         // With how many, so it can be weighed against a lookup.
         let ordered = (leaves.len() == 1
+            && leaves[0].stored()
             && in_key_order(&leaves[0].plan)
             && self
                 .store
@@ -1844,7 +1965,7 @@ impl<'a> Database<'a> {
                 .len();
             let range = offset..offset + width;
             offset += width;
-            if skip.contains(&l) {
+            if skip.contains(&l) || !leaf.stored() {
                 continue;
             }
             let mine = |f: &Filter| matches!(f, Filter::Compare(i, Check::Literal(_)) if range.contains(i));
@@ -2052,6 +2173,7 @@ impl<'a> Database<'a> {
             .len()
             == 1
             && own == [0]
+            && plan.leaves[0].stored()
             && !nested
             && self.join != Some(JoinMethod::Hash)
         {
@@ -2132,6 +2254,9 @@ impl<'a> Database<'a> {
     }
 
     fn run_leaf(&self, leaf: &Leaf) -> Result<Rows, Error> {
+        if let Some(plan) = &leaf.derived {
+            return self.execute(plan);
+        }
         table::execute_in(
             &leaf.plan,
             &leaf
@@ -3265,9 +3390,19 @@ pub struct Leaf {
     alias: Option<String>,
     plan: Plan,
     full_scan: &'static str,
+    /// A subquery in `FROM`: the rows are its answer, and `table` is only
+    /// its name and attributes. Its first attribute is no key, so no `get`
+    /// reads it.
+    derived: Option<Box<QueryPlan>>,
 }
 
 impl Leaf {
+    /// Whether its rows are a table's, stored under their keys.
+    fn stored(&self) -> bool {
+        self.derived
+            .is_none()
+    }
+
     fn name(&self) -> &str {
         self.alias
             .as_deref()
@@ -3794,6 +3929,10 @@ impl Leaf {
     fn explain(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
         let Table { name, id, .. } = &self.table;
         let indent = "  ".repeat(depth);
+        if let Some(plan) = &self.derived {
+            writeln!(f, "{indent}From (subquery) AS {name}")?;
+            return plan.explain(f, depth + 1);
+        }
         match &self.alias {
             None => writeln!(f, "{indent}From {name} (table {id})")?,
             Some(alias) => writeln!(f, "{indent}From {name} AS {alias} (table {id})")?,
@@ -5148,6 +5287,10 @@ mod tests {
         (SELECT * FROM wanted w WHERE NOT EXISTS \
         (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))";
     const DIVIDE: &str = "SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted";
+    /// The algebra's π(R) − π((π(R) × S) − R), with subqueries in `FROM`.
+    const ALGEBRA: &str = "SELECT maker FROM computers EXCEPT SELECT missing.maker FROM \
+        (SELECT m.maker, w.year FROM (SELECT DISTINCT maker FROM computers) m, wanted w \
+        EXCEPT SELECT maker, year FROM computers) missing";
 
     /// Division, both ways, agrees with the makers whose years include
     /// every wanted year, over many small random tables.
@@ -5202,6 +5345,98 @@ mod tests {
                     expected,
                     "{order:?} {sold:?} {wanted:?}"
                 );
+                assert_eq!(rows(&db, ALGEBRA), expected, "{order:?} {sold:?} {wanted:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_subquery_in_from_is_a_table_with_no_key() {
+        let queries = [
+            "SELECT * FROM (SELECT maker, year FROM computers WHERE year > 1979) recent",
+            "SELECT b.maker FROM (SELECT * FROM (SELECT maker FROM computers UNION SELECT maker FROM consoles) a) b",
+            // An equality on its first attribute is no key: a lookup can
+            // read makers, but never the subquery.
+            "SELECT m.key, x.maker FROM makers m, (SELECT maker FROM computers) x WHERE x.maker = m.key",
+            "SELECT x.maker, m.since FROM (SELECT maker FROM computers) x, makers m WHERE x.maker = m.key AND m.since < 1975",
+            "SELECT key FROM makers WHERE EXISTS (SELECT * FROM (SELECT maker FROM computers) c WHERE c.maker = makers.key)",
+            "SELECT key FROM makers WHERE NOT EXISTS (SELECT * FROM (SELECT maker, year FROM consoles) c WHERE c.maker = makers.key AND c.year > 1980)",
+            "SELECT c.key, x.maker, m.since FROM computers c, (SELECT maker, year FROM consoles) x, makers m WHERE c.maker = x.maker AND x.maker = m.key",
+            "SELECT x.maker FROM (SELECT maker FROM computers) AS x, (SELECT maker FROM consoles) AS y WHERE x.maker = y.maker",
+            // One row by the time the subquery joins: a lookup would look
+            // cheapest, if a subquery could be read by its first attribute.
+            "SELECT c.key, x.year FROM computers c, makers m, (SELECT maker, year FROM consoles) x WHERE c.key = 'c64' AND c.maker = m.key AND m.key = x.maker",
+        ];
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            for text in [
+                "CREATE TABLE makers (since INTEGER)",
+                "CREATE TABLE computers (maker TEXT, year INTEGER)",
+                "CREATE TABLE consoles (maker TEXT, year INTEGER)",
+                "INSERT INTO makers VALUES ('apple', 1976)",
+                "INSERT INTO makers VALUES ('atari', 1972)",
+                "INSERT INTO makers VALUES ('commodore', 1954)",
+                "INSERT INTO makers VALUES ('nintendo', 1889)",
+                "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+                "INSERT INTO computers VALUES ('mac', 'apple', 1984)",
+                "INSERT INTO computers VALUES ('atari-800', 'atari', 1979)",
+                "INSERT INTO computers VALUES ('c64', 'commodore', 1982)",
+                "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)",
+                "INSERT INTO consoles VALUES ('atari-2600', 'atari', 1977)",
+                "INSERT INTO consoles VALUES ('nes', 'nintendo', 1983)",
+                "INSERT INTO consoles VALUES ('c64gs', 'commodore', 1990)",
+            ] {
+                run(&db, text).unwrap();
+            }
+            let nested = Database::open(&store)
+                .unwrap()
+                .with_join(JoinMethod::Product);
+            for method in [None, Some(JoinMethod::Hash), Some(JoinMethod::Merge)] {
+                let db = match method {
+                    None => Database::open(&store).unwrap(),
+                    Some(m) => Database::open(&store)
+                        .unwrap()
+                        .with_join(m),
+                };
+                for text in queries {
+                    let found = rows(&db, text);
+                    assert!(!found.is_empty(), "{text}: no rows to compare");
+                    assert_eq!(found, rows(&nested, text), "{order:?} {method:?}: {text}");
+                    let Statement::Query(q) = parse(text).unwrap() else {
+                        unreachable!()
+                    };
+                    let plan = db
+                        .plan(&q)
+                        .unwrap()
+                        .to_string();
+                    assert!(plan.contains("From (subquery) AS "), "{plan}");
+                }
+            }
+            assert_eq!(
+                rows(&db, "SELECT * FROM (SELECT maker FROM computers WHERE year = 1984) x"),
+                ["apple"]
+            );
+            // A lookup isn't possible on a subquery, so forcing one fails.
+            let lookup = Database::open(&store)
+                .unwrap()
+                .with_join(JoinMethod::Lookup);
+            assert!(matches!(run(&lookup, queries[7]), Err(Error::NoLookup)));
+            assert!(matches!(
+                run(&db, "SELECT * FROM (SELECT c.key, d.key FROM computers c, consoles d) x"),
+                Err(Error::RepeatedAttribute(a)) if a == "key"
+            ));
+            assert!(matches!(
+                run(&db, "SELECT * FROM (SELECT maker FROM computers) x, (SELECT maker FROM consoles) x"),
+                Err(Error::RepeatedSource(_))
+            ));
+            for bad in [
+                "SELECT * FROM (SELECT maker FROM computers)",
+                "SELECT * FROM (computers) x",
+                "SELECT * FROM (SELECT maker FROM computers x",
+            ] {
+                assert!(parse(bad).is_err(), "{bad}");
             }
         }
     }

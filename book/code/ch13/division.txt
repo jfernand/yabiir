@@ -162,6 +162,37 @@ plan:
 (1 row)
 rows visited: 275
 
+$ sql DIR "SELECT maker FROM computers EXCEPT SELECT missing.maker FROM (SELECT m.maker, w.year FROM (SELECT DISTINCT maker FROM computers) m, wanted w EXCEPT SELECT maker, year FROM computers) missing" --sorted
+plan:
+  Except (merge)
+    Sort
+      From computers (table 1)
+        Project maker
+          FullScan (scan: the table's keys)
+    Sort
+      Project missing.maker
+        From (subquery) AS missing
+          Except (merge)
+            Sort
+              Project m.maker, w.year
+                Product (nested folds: each table once per row before it)
+                  From (subquery) AS m
+                    From computers (table 1)
+                      Distinct
+                        Project maker
+                          FullScan (scan: the table's keys)
+                  From wanted AS w (table 2)
+                    FullScan (scan: the table's keys)
+            Sort
+              From computers (table 1)
+                Project maker, year
+                  FullScan (scan: the table's keys)
+ maker
+-----------
+ commodore
+(1 row)
+rows visited: 41
+
 $ sql DIR "SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted" --sorted
 plan:
   Divide (each group of the left side against the right)

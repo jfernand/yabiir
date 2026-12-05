@@ -1,6 +1,7 @@
 #!/bin/sh
 # Fills two tables through `sql` and runs this chapter's divisions: DIVIDE BY, the double NOT EXISTS
-# of SQL, the subqueries and AND they're built from, IN and NOT IN, an empty divisor, and the costs.
+# of SQL, the subqueries and AND they're built from, IN and NOT IN, the algebra's expression with
+# subqueries in FROM, an empty divisor, and the costs.
 # Usage (from the repository root): book/code/ch13/run.sh <empty-scratch-dir>
 set -e
 D="$1/store"
@@ -35,6 +36,7 @@ q "$N" --sorted
 q "SELECT key FROM computers WHERE year IN (SELECT year FROM wanted)" --sorted
 q "SELECT key FROM computers WHERE year IN (1977, 1985)" --sorted
 q "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE w.year NOT IN (SELECT d.year FROM computers d WHERE d.maker = c.maker))" --sorted
+q "SELECT maker FROM computers EXCEPT SELECT missing.maker FROM (SELECT m.maker, w.year FROM (SELECT DISTINCT maker FROM computers) m, wanted w EXCEPT SELECT maker, year FROM computers) missing" --sorted
 s "DELETE FROM wanted WHERE key = 'first'"
 s "DELETE FROM wanted WHERE key = 'last'"
 q "SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted" --sorted

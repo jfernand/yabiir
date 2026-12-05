@@ -50,8 +50,58 @@ Read it from the inside:
 "For all" becomes "not missing any", which is why the definition needs −.#footnote[@ch-calculus goes
 the other way: Codd's reduction of the calculus to the algebra turns each ∀ into a division.]
 
-yabiir-sql can't run that expression as written, because a `FROM` reads tables, not queries. So it
-gets the operator itself.
+In SQL each operand is a query, and the outer − needs the answer of the inner one as a table to
+project. A `FROM` can read a query's answer if it's given a name: a _subquery in `FROM`_, which SQL
+calls a derived table. Its attributes are the query's, without the table in front, so `missing` has
+`maker` and `year`. Written that way, the expression runs as it stands:
+
+#output(title: "$ sql DIR \"SELECT maker FROM computers EXCEPT SELECT missing.maker FROM (SELECT m.maker, w.year FROM (SELECT DISTINCT maker FROM computers) m, wanted w EXCEPT SELECT maker, year FROM computers) missing\" --sorted", size: 6.8pt)[```
+plan:
+  Except (merge)
+    Sort
+      From computers (table 1)
+        Project maker
+          FullScan (scan: the table's keys)
+    Sort
+      Project missing.maker
+        From (subquery) AS missing
+          Except (merge)
+            Sort
+              Project m.maker, w.year
+                Product (nested folds: each table once per row before it)
+                  From (subquery) AS m
+                    From computers (table 1)
+                      Distinct
+                        Project maker
+                          FullScan (scan: the table's keys)
+                  From wanted AS w (table 2)
+                    FullScan (scan: the table's keys)
+            Sort
+              From computers (table 1)
+                Project maker, year
+                  FullScan (scan: the table's keys)
+ maker
+-----------
+ commodore
+(1 row)
+rows visited: 41
+```]
+
+Read it from the bottom up, as the algebra:
+
+- The four makers, `SELECT DISTINCT`, times the two years: eight pairs.
+- The pairs in `computers` taken away, by the merge of @ch-tables, leave the missing ones.
+- Their makers are taken from all the makers, by another merge.
+
+It reads 41 records: `computers` three times, and `wanted` once for each maker.
+
+A subquery in `FROM` is planned on its own, and can't name the query around it. Its rows are stored
+nowhere, so they have no key. Its first attribute is only the first of its answer, and the planner
+never does a `get` on it or takes its rows to be in key order. In a join it's read whole, and put in
+a hash table, sorted, or used to look up the other side when that side is joined on its key.
+
+It runs, but it builds every maker with every wanted year to find the few that are missing, and
+sorts three times. The question is simpler than that. So yabiir-sql gets the operator itself.
 
 == DIVIDE BY
 
@@ -316,6 +366,8 @@ That's division: "for all", as an operator, and as SQL spells it without one.
 #takeaways(
   [Division answers "for all": the rows of `R` that appear with every row of `S`.
    $R div S = pi(R) - pi((pi(R) times S) - R)$.],
+  [With a subquery in `FROM`, the algebra's expression runs as SQL, as three set operators around a
+   product.],
   [SQL has no division. It writes ∀ as ¬∃¬: a `NOT EXISTS` around a correlated subquery around another
    `NOT EXISTS`.],
   [A correlated subquery names attributes of the query around it, and runs once for each of that
@@ -328,6 +380,5 @@ That's division: "for all", as an operator, and as SQL spells it without one.
 )
 
 #todo(
-  [A subquery in `FROM`, so the algebra's expression for ÷ runs as written.],
   [Check what SQL implementations make of the double `NOT EXISTS`: whether any recognizes it as division.],
 )

@@ -295,6 +295,11 @@ pub enum Error {
         table: String,
         key: String,
     },
+    /// `DROP TABLE` of a table another table's foreign key references.
+    TableReferenced {
+        table: String,
+        by: String,
+    },
     /// A delete, or a change of key, of a row another row still names.
     StillReferenced {
         table: String,
@@ -327,7 +332,7 @@ impl fmt::Display for Error {
             Error::UnknownTable(t) => write!(f, "no table named {t}"),
             Error::TableExists(t) => write!(f, "table {t} already exists"),
             Error::RepeatedAttribute(name) => write!(f, "there is already an attribute {name}"),
-            Error::ReadOnlyTable(t) => write!(f, "{t} is written only by CREATE TABLE"),
+            Error::ReadOnlyTable(t) => write!(f, "{t} is written only by CREATE TABLE and DROP TABLE"),
             Error::NotUnionCompatible { left, right } => {
                 write!(
                     f,
@@ -383,6 +388,9 @@ impl fmt::Display for Error {
                 "{attribute} references {table}, which has no key {}",
                 Literal(key.as_bytes())
             ),
+            Error::TableReferenced { table, by } => {
+                write!(f, "table {table} is still referenced by {by}")
+            }
             Error::StillReferenced { table, key, by } => write!(
                 f,
                 "{} in {table} is still referenced by {by}",

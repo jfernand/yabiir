@@ -67,6 +67,8 @@ pub enum Statement {
     InsertSelect(InsertSelect),
     Delete(Delete),
     Update(Update),
+    /// `DROP TABLE name`.
+    Drop(String),
 }
 
 /// `CREATE TABLE name (attributes)`.
@@ -244,8 +246,12 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
         Statement::Delete(table::delete(&mut p)?)
     } else if p.is_word("UPDATE") {
         Statement::Update(table::update(&mut p)?)
+    } else if p.is_word("DROP") {
+        p.advance();
+        p.expect_word("TABLE")?;
+        Statement::Drop(table::name(&mut p, "a table")?.to_ascii_lowercase())
     } else {
-        return Err(p.error("CREATE, SELECT, INSERT, DELETE or UPDATE"));
+        return Err(p.error("CREATE, SELECT, INSERT, DELETE, UPDATE or DROP"));
     };
     end(&p)?;
     Ok(statement)
@@ -724,6 +730,8 @@ pub enum Outcome {
     Inserted(usize),
     Deleted(Deleted),
     Updated(Updated),
+    /// The table dropped, and how many of its rows went with it.
+    Dropped { table: String, rows: usize },
     Rows(Rows),
 }
 
@@ -996,8 +1004,8 @@ impl<'a> Database<'a> {
                     table: target.clone(),
                 });
             }
-            // Tables are never dropped, so one that exists now still will
-            // when the batch goes in. A table can reference itself.
+            // A table can reference itself. Another has to be there when
+            // the batch goes in: see `touches` below.
             if *target != create.table {
                 self.writable(target)?;
             }
@@ -1009,7 +1017,37 @@ impl<'a> Database<'a> {
             .map(|attribute| schema.index_of(attribute))
             .collect::<Result<Vec<usize>, Error>>()?;
         let counter = self.counter_key();
+        let mut targets: Vec<&String> = create
+            .references
+            .iter()
+            .map(|(_, target)| target)
+            .filter(|target| **target != create.table)
+            .collect();
+        targets.sort();
+        targets.dedup();
         for attempt in 0..WRITE_ATTEMPTS {
+            // Each table it references is rewritten as it is, with a check
+            // of the version read: a DROP TABLE of it that comes first fails
+            // this batch, and one that comes after fails its own check of
+            // that version, and reads the catalog again.
+            let mut touches = Vec::new();
+            for target in &targets {
+                let key = self.catalog_key(target);
+                let Some(current) = self
+                    .store
+                    .get_versioned(&key)?
+                else {
+                    return Err(Error::UnknownTable((*target).clone()));
+                };
+                touches.push(Op::Check {
+                    key: key.clone(),
+                    cond: Cond::Version(current.version),
+                });
+                touches.push(Op::Put {
+                    key,
+                    value: current.value,
+                });
+            }
             let bad = || Error::BadRecord {
                 key: "next_id".into(),
                 why: "it isn't an 8-byte integer".into(),
@@ -1034,7 +1072,7 @@ impl<'a> Database<'a> {
                 references: references.clone(),
                 cascade: cascade.clone(),
             };
-            let batch = vec![
+            let mut batch = vec![
                 Op::Check {
                     key: self.catalog_key(&create.table),
                     cond: Cond::Absent,
@@ -1051,6 +1089,7 @@ impl<'a> Database<'a> {
                         .to_vec(),
                 },
             ];
+            batch.extend(touches);
             match self
                 .store
                 .write_batch(batch)
@@ -1065,6 +1104,115 @@ impl<'a> Database<'a> {
             }
         }
         Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+    }
+
+    /// Drop a table. One batch takes its row out of the catalog, with a
+    /// check of the version the scan for foreign keys that reference it
+    /// read; a `CREATE TABLE` that references it rewrites that row. Then
+    /// its rows and its index entries go, a page at a time, with no checks:
+    /// no table has the id any more, and none will, since the counter only
+    /// grows. A write that read the table before the drop and goes in after
+    /// leaves rows under that id, which nothing reads.
+    pub fn drop_table(&self, name: &str) -> Result<usize, Error> {
+        let table = self.writable(name)?;
+        let key = self.catalog_key(&table.name);
+        let mut gone = false;
+        for attempt in 0..WRITE_ATTEMPTS {
+            let Some(current) = self
+                .store
+                .get_versioned(&key)?
+            else {
+                return Err(Error::UnknownTable(table.name));
+            };
+            if let Some((other, i)) = self
+                .referencing(&table.name)?
+                .into_iter()
+                .find(|(other, _)| other.id != table.id)
+            {
+                return Err(Error::TableReferenced {
+                    table: table.name,
+                    by: format!(
+                        "{}.{}",
+                        other.name,
+                        other
+                            .schema
+                            .columns[i]
+                            .0
+                    ),
+                });
+            }
+            let batch = vec![
+                Op::Check {
+                    key: key.clone(),
+                    cond: Cond::Version(current.version),
+                },
+                Op::Delete { key: key.clone() },
+            ];
+            match self
+                .store
+                .write_batch(batch)
+                .wait()
+            {
+                Ok(_) => {
+                    gone = true;
+                    break;
+                }
+                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !gone {
+            return Err(Error::TooManyConflicts(WRITE_ATTEMPTS));
+        }
+        let rows = self.stored_keys(table.id)?;
+        let count = rows.len();
+        let entries = self.stored_keys(index_id(table.id))?;
+        for page in rows
+            .into_iter()
+            .chain(entries)
+            .collect::<Vec<_>>()
+            .chunks(DROP_PAGE)
+        {
+            let batch = page
+                .iter()
+                .map(|key| Op::Delete { key: key.clone() })
+                .collect();
+            self.store
+                .write_batch(batch)
+                .wait()?;
+        }
+        Ok(count)
+    }
+
+    /// Every stored key that starts with `prefix`: a range of a sorted
+    /// store, and every key of a hashed one.
+    fn stored_keys(&self, prefix: i64) -> Result<Vec<Vec<u8>>, Error> {
+        let prefix = encode_key(&[Datum::Integer(prefix)]);
+        if self
+            .store
+            .key_order()
+            == KeyOrder::Sorted
+        {
+            let (start, end) = prefix_range(&prefix);
+            return Ok(self
+                .store
+                .scan(
+                    start
+                        .as_ref()
+                        .map(Vec::as_slice),
+                    end.as_ref()
+                        .map(Vec::as_slice),
+                )?
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect());
+        }
+        Ok(self
+            .store
+            .list_keys()?
+            .into_iter()
+            .filter(|key| key.starts_with(&prefix))
+            .collect())
     }
 
     /// Look up a table that a statement writes.
@@ -2431,6 +2579,13 @@ impl<'a> Database<'a> {
                     &guard,
                 )?)
             }
+            Statement::Drop(name) => {
+                let rows = self.drop_table(name)?;
+                Outcome::Dropped {
+                    table: name.clone(),
+                    rows,
+                }
+            }
             Statement::Update(u) => {
                 let (table, plan) = self.plan_update(u)?;
                 let guard = self.guard(&table)?;
@@ -2459,6 +2614,9 @@ struct Constraints<'d, 'a> {
 /// the keydir and a read from anywhere in the log, against the next record
 /// of a range.
 const GET_COST: f64 = 2.0;
+
+/// How many deletes `DROP TABLE` puts in one batch.
+const DROP_PAGE: usize = 1000;
 
 /// The prefix of the index entries of table `id`. Rows are under `id`,
 /// which is never negative, so the two never share a key.
@@ -3660,7 +3818,7 @@ mod tests {
             ),
             (
                 "DELETE FROM tables",
-                "tables is written only by CREATE TABLE",
+                "tables is written only by CREATE TABLE and DROP TABLE",
             ),
             (
                 "SELECT key FROM computers UNION SELECT year FROM consoles",
@@ -5173,6 +5331,107 @@ mod tests {
             assert_eq!(rows(&db, text), rows(&as_written, text));
             assert!(!rows(&db, text).is_empty());
         }
+    }
+
+    #[test]
+    fn drop_table_takes_its_rows_and_entries_unless_another_table_references_it() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            for text in [
+                "CREATE TABLE makers (since INTEGER)",
+                "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)",
+                "CREATE TABLE people (boss TEXT REFERENCES people)",
+                "INSERT INTO makers VALUES ('apple', 1976)",
+                "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+                "INSERT INTO computers VALUES ('mac', 'apple', 1984)",
+                "INSERT INTO people VALUES ('ada', 'ada')",
+                "INSERT INTO people VALUES ('bob', 'ada')",
+            ] {
+                run(&db, text).unwrap();
+            }
+            let prefixes = |id: i64| {
+                store
+                    .list_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|key| {
+                        matches!(
+                            crate::key::decode_key(key).ok().as_deref(),
+                            Some([Datum::Integer(n), ..]) if *n == id || *n == index_id(id)
+                        )
+                    })
+                    .count()
+            };
+            let computers = db.table("computers").unwrap();
+            assert_eq!(prefixes(computers.id), 4);
+            assert!(matches!(
+                run(&db, "DROP TABLE makers"),
+                Err(Error::TableReferenced { by, .. }) if by == "computers.maker"
+            ));
+            assert!(matches!(
+                run(&db, "DROP TABLE tables"),
+                Err(Error::ReadOnlyTable(_))
+            ));
+            assert!(matches!(
+                run(&db, "DROP TABLE nothing"),
+                Err(Error::UnknownTable(_))
+            ));
+            assert!(matches!(
+                run(&db, "DROP TABLE computers").unwrap(),
+                Outcome::Dropped { rows: 2, .. }
+            ));
+            assert_eq!(prefixes(computers.id), 0);
+            assert!(matches!(
+                run(&db, "SELECT * FROM computers"),
+                Err(Error::UnknownTable(_))
+            ));
+            // Nothing references makers now, and a table that references
+            // only itself can go.
+            run(&db, "DROP TABLE makers").unwrap();
+            run(&db, "DROP TABLE people").unwrap();
+            assert_eq!(rows(&db, "SELECT key FROM tables"), ["tables"]);
+            // The name is free again, under a new id.
+            let Outcome::Created(again) =
+                run(&db, "CREATE TABLE computers (year INTEGER)").unwrap()
+            else {
+                unreachable!()
+            };
+            assert!(again.id > computers.id);
+            assert!(rows(&db, "SELECT * FROM computers").is_empty());
+        }
+    }
+
+    #[test]
+    fn a_drop_and_a_create_that_references_the_table_are_never_both_done() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Sorted);
+        let db = Database::open(&store).unwrap();
+        let (mut created, mut dropped) = (0, 0);
+        for n in 0..200 {
+            run(&db, &format!("CREATE TABLE t{n} (a TEXT)")).unwrap();
+            let (create, drop) = std::thread::scope(|s| {
+                // The create starts later each round, so that some rounds
+                // it comes in the middle of the drop.
+                let create = s.spawn(|| {
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < std::time::Duration::from_micros(10 * n) {
+                        std::hint::spin_loop();
+                    }
+                    run(&db, &format!("CREATE TABLE r{n} (a TEXT REFERENCES t{n})"))
+                });
+                let drop = s.spawn(|| run(&db, &format!("DROP TABLE t{n}")));
+                (create.join().unwrap(), drop.join().unwrap())
+            });
+            match (create, drop) {
+                (Ok(_), Err(Error::TableReferenced { .. })) => created += 1,
+                (Err(Error::UnknownTable(_)), Ok(_)) => dropped += 1,
+                other => panic!("both or neither: {other:?}"),
+            }
+        }
+        eprintln!("created {created}, dropped {dropped}");
+        assert_eq!(created + dropped, 200);
     }
 
     #[test]

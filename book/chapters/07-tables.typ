@@ -206,7 +206,7 @@ CREATE TABLE games (title TEXT, title INTEGER)
 error: there is already an attribute title
 
 INSERT INTO tables VALUES ('games', 3, 'title text')
-error: tables is written only by CREATE TABLE
+error: tables is written only by CREATE TABLE and DROP TABLE
 
 SELECT * FROM games
 error: no table named games
@@ -214,8 +214,9 @@ error: no table named games
 
 An `INSERT` into the catalog would describe a table without giving it an id from the counter, and an
 `UPDATE` could change the attributes of a table whose rows are already written in the old ones. So
-`tables` can be read by any statement and written only by `CREATE TABLE`. There is no `ALTER TABLE`
-and no `DROP TABLE`.
+`tables` can be read by any statement and written only by `CREATE TABLE`, and by `DROP TABLE`,
+below. There is no `ALTER TABLE`: a table's rows are written in its attributes, and changing them
+means rewriting every row or keeping, with each row, the attributes it was written in.
 
 The `attributes` field is a list, stored as text, and a relation in first normal form wouldn't hold
 one. The relational way is a second catalog table with one row per attribute, whose key is the pair
@@ -223,6 +224,44 @@ one. The relational way is a second catalog table with one row per attribute, wh
 with the same grammar as `CREATE TABLE` whenever a table is looked up. SQLite does the same: its
 catalog, `sqlite_schema`, keeps the text of each `CREATE` statement and parses it again when the
 database is opened @sqlite-schema.
+
+=== Dropping a table
+
+`DROP TABLE` takes the table's row out of the catalog, and then its rows:
+
+#output(title: "$ sql DIR \"…\"", size: 6.8pt)[```
+CREATE TABLE notes (text TEXT)
+created table notes (id 3)
+
+INSERT INTO notes VALUES ('n1', 'drop me')
+inserted 1 row
+
+DROP TABLE notes
+dropped table notes and its 1 row
+
+SELECT * FROM notes
+error: no table named notes
+```]
+
+The first batch is one delete, of the catalog row, with a check of the version it had when the
+statement read it. Once that batch is in, no statement can find the table, so its rows go in later
+batches of a thousand deletes each, with no checks. Their keys start with the table's id, so in a
+sorted store they are one range; a hashed store lists every key and keeps those with the prefix. No
+later table gets the id, even one with the same name, because ids come from the counter and the
+counter only grows. If the program stops between the batches, the rows left under the id are in no
+answer again; they take space, and a hashed store's scans step over them. A write that looked the table up before the drop and goes in
+after it leaves rows the same way.
+
+@ch-foreign-keys adds foreign keys, and with them a table that another table's foreign key
+references. `DROP TABLE` refuses to drop it, as `DELETE` refuses a row another row names. That brings
+back a race like the one for ids: a `CREATE TABLE` that references a table checks the table is
+there, a `DROP TABLE` of it checks that nothing references it, and both checks can pass. So
+`CREATE TABLE` also puts back the catalog row of each table it references, unchanged, with a check
+of the version it read. The rewrite gives the row a new version. A drop that read the old one fails
+its check, scans the catalog again, and finds the new table; a drop that went in first fails the
+create's check. In a test that starts the create a little later each round, each of the two
+statements won some rounds and both never did. Without the rewrite, both won the first round. The
+rewrite costs no concurrency: two `CREATE TABLE`s already conflict on the counter.
 
 == Union, intersection, difference
 
@@ -458,16 +497,19 @@ others.
   [`UNION`, `INTERSECT` and `EXCEPT` are one merge of two sorted sets, differing only in which rows
    they keep.],
   [A sorted store gives the merge its order for free when the answer starts with the key.],
+  [`DROP TABLE` takes the catalog row in one batch, then the rows, unchecked: no later table gets the
+   id. A `CREATE TABLE` rewrites the rows of the tables it references, so a drop of one can't miss
+   it.],
   [`UNION ALL` keeps repeats and needs no merge. `INTERSECT` binds tighter than `UNION` and `EXCEPT`.],
 )
 
 #todo(
-  [`DROP TABLE` and `ALTER TABLE`.],
+  [`ALTER TABLE`.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 3
-// body: abd514565d9a
+// revision: 4
+// body: 3284291ca88f
 // activity: 2026-12-02 | r1 | stage | yabiir | note | tracking started at research-done
 // activity: 2026-12-02 | r1 | stage | yabiir | note | new chapter, not reviewed by the author
 // chapter-status:end

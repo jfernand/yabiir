@@ -133,6 +133,11 @@ Not an operator, but π and σ need it to mean anything beyond one value.
   describes itself with its own tables (Rule 4 of Codd's 1985 twelve rules). `CREATE TABLE` is a
   `write_batch`: `Cond::Absent` on the name, and a version check on the counter that hands out ids.
   No `ALTER TABLE` and no migrations.
+- **`DROP TABLE`** (added 2026-12-05): one batch deletes the catalog row with a version check, then
+  the rows and index entries go in unchecked pages; ids are never reused, so leftovers are garbage
+  nobody reads. Refused while another table's foreign key references the table. `CREATE TABLE …
+  REFERENCES t` rewrites `t`'s catalog row with a version check, so a concurrent drop can't miss the
+  new reference (tested by a race; without the rewrite it fails on the first round).
 - **yabiir needs:** two ordered scans, merged in one pass: union, intersection and difference of two
   sorted key streams are three variations of the same merge loop.
 - **Note:** `UNION` is the set operator. `UNION ALL` is SQL's bag version: added later (2026-12-05) as a

@@ -65,6 +65,9 @@ fn main() {
         Ok(Outcome::Inserted(n)) => println!("inserted {n} {}", rows_word(n)),
         Ok(Outcome::Deleted(d)) => println!("deleted {} {}", d.rows, rows_word(d.rows)),
         Ok(Outcome::Updated(u)) => println!("updated {} {}", u.rows, rows_word(u.rows)),
+        Ok(Outcome::Dropped { table, rows }) => {
+            println!("dropped table {table} and its {rows} {}", rows_word(rows))
+        }
         Ok(Outcome::Rows(rows)) => print_rows(&rows),
         Err(e) => println!("error: {e}"),
     }

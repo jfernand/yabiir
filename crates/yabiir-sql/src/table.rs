@@ -1295,10 +1295,17 @@ impl Held {
     }
 
     /// The checks, one per row however many rows name it: a check that sees
-    /// the batch's own write of a row would fail.
-    pub fn ops(&self, store: &Engine) -> Result<Vec<Op>, Error> {
+    /// the batch's own write of a row would fail. A row that `batch` writes
+    /// is checked by it already, and a touch would put back its old value.
+    pub fn ops(&self, store: &Engine, batch: &[Op]) -> Result<Vec<Op>, Error> {
         let mut ops = Vec::new();
         for (stored, (attribute, table, key)) in &self.rows {
+            if batch
+                .iter()
+                .any(|op| matches!(op, Op::Put { key, .. } if key == stored))
+            {
+                continue;
+            }
             let Some(current) = store.get_versioned(stored)? else {
                 return Err(Error::UnknownReference {
                     attribute: attribute.clone(),
@@ -1356,7 +1363,8 @@ pub fn insert_in(
                 value: value.clone(),
             },
         ];
-        batch.extend(held.ops(extent.store)?);
+        let held = held.ops(extent.store, &batch)?;
+        batch.extend(held);
         match extent
             .store
             .write_batch(batch)
@@ -1473,7 +1481,8 @@ pub fn delete_in(
         if rows == 0 {
             return Ok(Deleted { rows, visited });
         }
-        batch.extend(held.ops(store)?);
+        let held = held.ops(store, &batch)?;
+        batch.extend(held);
         match store
             .write_batch(batch)
             .wait()
@@ -1685,7 +1694,8 @@ pub fn update_in(
         if let (Some(key), true) = (&moved_to, rows > 1) {
             return Err(Error::DuplicateKey(key.clone()));
         }
-        batch.extend(held.ops(store)?);
+        let held = held.ops(store, &batch)?;
+        batch.extend(held);
         match store
             .write_batch(batch)
             .wait()

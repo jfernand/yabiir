@@ -112,6 +112,48 @@ deleted 1 row
 $ sql DIR "DELETE FROM makers WHERE key = 'atari'"
 deleted 1 row
 
+$ sql DIR "CREATE TABLE models (follows TEXT REFERENCES models)"
+created table models (id 4)
+
+$ sql DIR "INSERT INTO models VALUES ('apple-i', 'apple-i')"
+inserted 1 row
+
+$ sql DIR "INSERT INTO models VALUES ('apple-ii', 'apple-i')"
+inserted 1 row
+
+$ sql DIR "INSERT INTO models VALUES ('apple-iii', 'apple-ii')"
+inserted 1 row
+
+$ sql DIR "INSERT INTO models VALUES ('lisa', 'apple-iv')"
+error: models.follows references models, which has no key 'apple-iv'
+
+$ sql DIR "DELETE FROM models WHERE key = 'apple-i'"
+error: 'apple-i' in models is still referenced by models.follows
+
+$ sql DIR "DELETE FROM models WHERE key = 'apple-iii'"
+deleted 1 row
+
+$ sql DIR "DELETE FROM models WHERE key = 'apple-ii'"
+deleted 1 row
+
+$ sql DIR "DELETE FROM models WHERE key = 'apple-i'"
+deleted 1 row
+
+$ sql DIR "INSERT INTO models VALUES ('pet', 'pet')"
+inserted 1 row
+
+$ sql DIR "INSERT INTO models VALUES ('vic-20', 'pet')"
+inserted 1 row
+
+$ sql DIR "UPDATE models SET follows = 'vic-20' WHERE key = 'pet'"
+updated 1 row
+
+$ sql DIR "DELETE FROM models WHERE key = 'pet'"
+error: 'pet' in models is still referenced by models.follows
+
+$ sql DIR "DELETE FROM models WHERE key = 'vic-20'"
+error: 'vic-20' in models is still referenced by models.follows
+
 $ reference-race DIR
 hold     rounds  insert   delete   both  dangling
 exists     1000       30      910     60        60

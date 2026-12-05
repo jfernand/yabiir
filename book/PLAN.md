@@ -209,6 +209,10 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   written in the row's batch. In a sorted store a delete checks the first entry of one range (about
   20 µs from 1,000 to 100,000 rows, against 7.7 ms by scan at 10,000); a hashed store still scans.
   44 bytes more per insert.
+  Later (2026-12-05): a table can reference itself. A row may name itself (the first row has to,
+  without NULL); a row named only by itself can be deleted; two rows that name each other can't. A
+  touch is left out for any row the batch writes (it put back the old value of a row the same
+  `UPDATE` changed), so an `INSERT … SELECT` of rows that name each other goes in.
   Later (2026-12-04): in a sorted store the planner chooses lookup or merge, for joins and
   semi-joins, by records read, from exact row counts (`Engine::count`, a walk of the keydir that
   reads no record). A `get` counts as 2 records, a sort as 1 per row. No plan in the book changes;

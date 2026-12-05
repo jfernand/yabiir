@@ -187,6 +187,54 @@ and all of them garbage for the next merge. And two inserts that name the same m
 of them retries, even though neither changes the maker. With many writers adding computers by
 `commodore`, `commodore`'s row is the one everyone writes.
 
+== A table that names itself
+
+A foreign key can reference its own table. `models` records, for each computer, the one it follows:
+
+#output(title: "$ sql DIR \"CREATE TABLE models (follows TEXT REFERENCES models)\"")[```
+created table models (id 4)
+```]
+
+Without `NULL`, the first row has nothing else to name, so it names itself. A row that names itself is
+written by the same batch that would check it, so the check is left out, and the touch of the last
+section too: the batch writes the row already. Every later row names one that's there:
+
+#output(title: "$ sql DIR \"INSERT INTO models VALUES ('apple-ii', 'apple-i')\"")[```
+inserted 1 row
+```]
+
+#output(title: "$ sql DIR \"INSERT INTO models VALUES ('lisa', 'apple-iv')\"")[```
+error: models.follows references models, which has no key 'apple-iv'
+```]
+
+With `apple-iii` following `apple-ii`, the rows go in the order they came: `apple-i` is refused while
+`apple-ii` names it, and goes after `apple-iii` and `apple-ii`. A row that only it names isn't kept by
+that:
+
+#output(title: "$ sql DIR \"DELETE FROM models WHERE key = 'apple-i'\"")[```
+deleted 1 row
+```]
+
+Two rows that name each other are kept by each other. After `pet` and a `vic-20` that follows it,
+`UPDATE models SET follows = 'vic-20' WHERE key = 'pet'` goes through, and neither can go:
+
+#output(title: "$ sql DIR \"DELETE FROM models WHERE key = 'pet'\"")[```
+error: 'pet' in models is still referenced by models.follows
+```]
+
+#output(title: "$ sql DIR \"DELETE FROM models WHERE key = 'vic-20'\"")[```
+error: 'vic-20' in models is still referenced by models.follows
+```]
+
+SQL gets out of the cycle with `NULL`, by setting one of the keys to it first, or with
+`ON DELETE CASCADE`, which deletes both. yabiir-sql has neither, and deletes one row at a time, so a
+cycle stays. Updating one of the two to name itself breaks it.
+
+Leaving the touch out for a row the batch writes matters beyond a row that names itself. An `UPDATE` of
+several rows can change one row and make another name it. The touch comes after the rows in the batch,
+so it would put back that row's old value. The batch checks the version of every row it writes, which
+is all the touch would add.
+
 That's referential integrity: every foreign key names a key, checked in the same batch that would break
 it.
 
@@ -195,7 +243,8 @@ it.
    constraint in the catalog.],
   [An insert or update that names a key that isn't there is refused, and so is a delete, or a change of
    key, of a row another row names.],
-  [Without `NULL`, there's no exception: every row names a row that exists.],
+  [Without `NULL`, there's no exception: every row names a row that exists. In a table that references
+   itself, the first row names itself, and two rows that name each other can't be deleted.],
   [Checking that the referenced row exists isn't enough with concurrent writers. The insert also
    rewrites the referenced row, so a delete that checked before it fails.],
   [A foreign key has an index, so a delete checks one range instead of every row. Measured: about
@@ -206,6 +255,5 @@ it.
 
 #todo(
   [`ON DELETE CASCADE`, or say why the book leaves it out.],
-  [A table whose foreign key references itself.],
   [Measure the touch's conflicts: many writers inserting rows that name the same maker.],
 )

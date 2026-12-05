@@ -1,7 +1,7 @@
 #!/bin/sh
 # Creates a table with a foreign key through `sql`, and runs this chapter's statements: rows that
 # name a maker that isn't there, deletes and updates of a maker that's still named, the join of
-# Chapter 11 with nothing left out, the race between an insert and a delete, and what a delete
+# Chapter 11 with nothing left out, a table that references itself, the race between an insert and a delete, and what a delete
 # of a maker costs with the index of computers.maker and without it.
 # Usage (from the repository root): book/code/ch12/run.sh <empty-scratch-dir>
 set -e
@@ -36,6 +36,20 @@ q "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)"
 q "SELECT computers.key, makers.since FROM computers, makers WHERE computers.maker = makers.key" --sorted
 q "DELETE FROM computers WHERE key = 'atari-800'"
 q "DELETE FROM makers WHERE key = 'atari'"
+q "CREATE TABLE models (follows TEXT REFERENCES models)"
+q "INSERT INTO models VALUES ('apple-i', 'apple-i')"
+q "INSERT INTO models VALUES ('apple-ii', 'apple-i')"
+q "INSERT INTO models VALUES ('apple-iii', 'apple-ii')"
+q "INSERT INTO models VALUES ('lisa', 'apple-iv')"
+q "DELETE FROM models WHERE key = 'apple-i'"
+q "DELETE FROM models WHERE key = 'apple-iii'"
+q "DELETE FROM models WHERE key = 'apple-ii'"
+q "DELETE FROM models WHERE key = 'apple-i'"
+q "INSERT INTO models VALUES ('pet', 'pet')"
+q "INSERT INTO models VALUES ('vic-20', 'pet')"
+q "UPDATE models SET follows = 'vic-20' WHERE key = 'pet'"
+q "DELETE FROM models WHERE key = 'pet'"
+q "DELETE FROM models WHERE key = 'vic-20'"
 echo "\$ reference-race DIR"; $B/reference-race "$1/race"
 echo
 echo "\$ delete-cost DIR"; $B/delete-cost "$1/delete-cost"

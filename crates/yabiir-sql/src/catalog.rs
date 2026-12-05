@@ -906,8 +906,10 @@ impl<'a> Database<'a> {
                 });
             }
             // Tables are never dropped, so one that exists now still will
-            // when the batch goes in.
-            self.writable(target)?;
+            // when the batch goes in. A table can reference itself.
+            if *target != create.table {
+                self.writable(target)?;
+            }
             references.push((i, target.clone()));
         }
         let counter = self.counter_key();
@@ -2179,7 +2181,8 @@ impl<'a> Database<'a> {
                 guard.row(None, Some(row), &mut held)?;
             }
             batch.truncate(rows);
-            batch.extend(held.ops(self.store)?);
+            let held = held.ops(self.store, &batch)?;
+            batch.extend(held);
             match self
                 .store
                 .write_batch(batch.clone())
@@ -2321,6 +2324,15 @@ impl Guard for Constraints<'_, '_> {
                     continue;
                 }
                 let key = text(new, *i);
+                // A row that names itself names a row the batch writes.
+                if target.id
+                    == self
+                        .table
+                        .id
+                    && key == text(new, 0)
+                {
+                    continue;
+                }
                 let attribute = &self
                     .table
                     .schema
@@ -2367,20 +2379,26 @@ impl Guard for Constraints<'_, '_> {
                 .columns[i]
                 .0
                 .clone();
+            // A row that names itself doesn't keep itself from going.
+            let itself = other.id
+                == self
+                    .table
+                    .id;
             let named = if self
                 .db
                 .use_index
                 && order == KeyOrder::Sorted
             {
-                // The entries of the index for this value: a range.
+                // The entries of the index for this value: a range. Its own
+                // entry, if the row names itself, is one of them.
+                let own = reference_entry(other.id, i, &key, &key);
                 let prefix = encode_key(&[
                     Datum::Integer(index_id(other.id)),
                     Datum::Integer(i as i64),
                     Datum::Text(key.clone()),
                 ]);
                 let (start, end) = prefix_range(&prefix);
-                !self
-                    .db
+                self.db
                     .store
                     .scan_page(
                         start
@@ -2389,23 +2407,25 @@ impl Guard for Constraints<'_, '_> {
                         end.as_ref()
                             .map(Vec::as_slice),
                         yabiir::Direction::Forward,
-                        1,
+                        2,
                     )?
-                    .is_empty()
+                    .iter()
+                    .any(|(entry, _)| !itself || *entry != own)
             } else {
                 let condition = Condition {
                     field: attribute.clone(),
                     test: Test::Equals(Datum::Text(key.clone())),
                 };
                 let plan = table::plan_where(Some(&condition), &other.schema, order)?;
-                !table::execute_in(
+                table::execute_in(
                     &plan,
                     &other.schema,
                     self.db
                         .extent(&other),
                 )?
                 .rows
-                .is_empty()
+                .iter()
+                .any(|row| !itself || text(row, 0) != key)
             };
             if named {
                 return Err(Error::StillReferenced {
@@ -4044,7 +4064,7 @@ mod tests {
             ("CREATE TABLE a (m TEXT REFERENCES tables)", |e| {
                 matches!(e, Error::ReadOnlyTable(_))
             }),
-            ("CREATE TABLE a (m TEXT REFERENCES a)", |e| {
+            ("CREATE TABLE a (m TEXT REFERENCES b)", |e| {
                 matches!(e, Error::UnknownTable(_))
             }),
         ] {
@@ -4618,6 +4638,95 @@ mod tests {
                 run(&db, "SELECT key FROM computers WHERE year IN ('m1')"),
                 Err(Error::Domain { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn a_table_can_reference_itself() {
+        for order in ORDERS {
+            for indexed in [true, false] {
+                let dir = TempDir::new();
+                let store = open(&dir, order);
+                let db = if indexed {
+                    Database::open(&store).unwrap()
+                } else {
+                    Database::open(&store)
+                        .unwrap()
+                        .without_reference_index()
+                };
+                run(
+                    &db,
+                    "CREATE TABLE computers (maker TEXT, before TEXT REFERENCES computers)",
+                )
+                .unwrap();
+                let insert = |key: &str, before: &str| {
+                    run(
+                        &db,
+                        &format!("INSERT INTO computers VALUES ('{key}', 'apple', '{before}')"),
+                    )
+                };
+                let delete =
+                    |key: &str| run(&db, &format!("DELETE FROM computers WHERE key = '{key}'"));
+                // The first names itself: there's no NULL to name nothing.
+                insert("apple-i", "apple-i").unwrap();
+                insert("apple-ii", "apple-i").unwrap();
+                insert("apple-iii", "apple-ii").unwrap();
+                assert!(matches!(
+                    insert("mac", "lisa"),
+                    Err(Error::UnknownReference { .. })
+                ));
+                assert!(matches!(
+                    delete("apple-i"),
+                    Err(Error::StillReferenced { .. })
+                ));
+                assert!(matches!(
+                    delete("apple-ii"),
+                    Err(Error::StillReferenced { .. })
+                ));
+                delete("apple-iii").unwrap();
+                delete("apple-ii").unwrap();
+                delete("apple-i").unwrap();
+                // Two rows that name each other can't go, one at a time.
+                insert("a", "a").unwrap();
+                insert("b", "a").unwrap();
+                run(&db, "UPDATE computers SET before = 'b' WHERE key = 'a'").unwrap();
+                assert!(matches!(delete("a"), Err(Error::StillReferenced { .. })));
+                assert!(matches!(delete("b"), Err(Error::StillReferenced { .. })));
+                assert_eq!(
+                    rows(&db, "SELECT key, before FROM computers"),
+                    ["a|b", "b|a"]
+                );
+                // One update of every row: `c` comes to name `a`, which the
+                // same batch writes.
+                insert("c", "c").unwrap();
+                run(
+                    &db,
+                    "UPDATE computers SET before = 'a' WHERE maker = 'apple'",
+                )
+                .unwrap();
+                assert_eq!(
+                    rows(&db, "SELECT key, before FROM computers"),
+                    ["a|a", "b|a", "c|a"]
+                );
+                // One insert of rows that name each other, and one row that
+                // names a row of neither.
+                run(&db, "CREATE TABLE old (maker TEXT, before TEXT)").unwrap();
+                run(&db, "INSERT INTO old VALUES ('x', 'apple', 'y')").unwrap();
+                run(&db, "INSERT INTO old VALUES ('y', 'apple', 'y')").unwrap();
+                run(&db, "INSERT INTO computers SELECT * FROM old").unwrap();
+                assert_eq!(
+                    rows(&db, "SELECT key, before FROM computers WHERE before = 'y'"),
+                    ["x|y", "y|y"]
+                );
+                run(&db, "INSERT INTO old VALUES ('z', 'apple', 'w')").unwrap();
+                assert!(matches!(
+                    run(
+                        &db,
+                        "INSERT INTO computers SELECT * FROM old WHERE key = 'z'"
+                    ),
+                    Err(Error::UnknownReference { .. })
+                ));
+            }
         }
     }
 }

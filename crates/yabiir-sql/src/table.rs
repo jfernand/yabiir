@@ -279,6 +279,8 @@ pub enum Error {
         left: String,
         right: String,
     },
+    /// `IN (subquery)` whose subquery doesn't give exactly one attribute.
+    NotOneAttribute(usize),
     /// A foreign key in a domain other than text, which every key is in.
     ReferenceDomain {
         attribute: String,
@@ -356,6 +358,10 @@ impl fmt::Display for Error {
                 f,
                 "the right side of DIVIDE BY has the attributes ({right}), which have to be the last \
                  of the left side's, and the left side has ({left})"
+            ),
+            Error::NotOneAttribute(found) => write!(
+                f,
+                "the subquery of IN has to give one attribute, and it gives {found}"
             ),
             Error::ReferenceDomain { attribute, table } => write!(
                 f,
@@ -590,8 +596,8 @@ pub enum Value {
     Plus(String, i64),
 }
 
-const RESERVED: [&str; 15] = [
-    "SELECT", "DISTINCT", "WHERE", "BETWEEN", "AND", "OR", "NOT", "EXISTS", "INSERT", "INTO",
+const RESERVED: [&str; 16] = [
+    "SELECT", "DISTINCT", "WHERE", "BETWEEN", "AND", "OR", "NOT", "EXISTS", "IN", "INSERT", "INTO",
     "VALUES", "DELETE", "FROM", "UPDATE", "SET",
 ];
 

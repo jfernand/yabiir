@@ -2,7 +2,7 @@
 
 = Division <ch-division>
 
-#status[Draft. Division, `AND` and `EXISTS` subqueries are in `yabiir-sql`'s `catalog` module, and every
+#status[Draft. Division, `AND`, `EXISTS` and `IN` subqueries are in `yabiir-sql`'s `catalog` module, and every
 output is a real run of this chapter's programs.]
 
 Every query so far has asked about rows that are there: the computers from 1982, the makers with a
@@ -174,6 +174,87 @@ years `c`'s maker is missing, and the outer `NOT EXISTS` keeps the makers that a
 It reads 275 records to `DIVIDE BY`'s 13. For each of the 11 computers it reads the 2 wanted years, and
 for each of those it reads all 11 computers again: $11 + 11 dot 2 + 11 dot 2 dot 11$.
 
+== IN and NOT IN
+
+SQL has a shorter way to write the simplest `EXISTS`: `IN`, with a subquery that gives one attribute.
+A row passes when its value is one of the subquery's. yabiir-sql runs it as the `EXISTS` it stands
+for, with the equality added to the subquery's `WHERE`, and the plan shows that:
+
+#output(title: "$ sql DIR \"SELECT key FROM computers WHERE year IN (SELECT year FROM wanted)\" --sorted", size: 6.8pt)[```
+plan:
+  Project computers.key
+    Filter EXISTS (subquery 1)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1 (run once per row, to its end)
+        Project wanted.year
+          Filter wanted.year = computers.year
+            From wanted (table 2)
+              FullScan (scan: the table's keys)
+ computers.key
+---------------
+ amiga
+ apple-ii
+ atari-st
+ pet
+(4 rows)
+rows visited: 33
+```]
+
+That's 11 records for `computers` and 2 for each of its rows. Like `EXISTS`, `IN` is a semi-join: a row
+comes out once, however many rows of the subquery match it, where the join of @ch-join would give it
+once for each. With a list of literals in place of the subquery, `IN` is the equalities joined by `OR`:
+
+#output(title: "$ sql DIR \"SELECT key FROM computers WHERE year IN (1977, 1985)\" --sorted", size: 6.8pt)[```
+plan:
+  Project computers.key
+    Filter (computers.year = 1977 OR computers.year = 1985)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+ computers.key
+---------------
+ amiga
+ apple-ii
+ atari-st
+ pet
+(4 rows)
+rows visited: 11
+```]
+
+`NOT IN` is `NOT EXISTS`, so division can be written with one of each. The middle subquery keeps the
+wanted years that aren't among the maker's years:
+
+#output(title: "$ sql DIR \"SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE w.year NOT IN (SELECT d.year FROM computers d WHERE d.maker = c.maker))\" --sorted", size: 6.2pt)[```
+plan:
+  Distinct
+    Project c.maker
+      Filter NOT EXISTS (subquery 1)
+        From computers AS c (table 1)
+          FullScan (scan: the table's keys)
+        Subquery 1 (run once per row, to its end)
+          Filter NOT EXISTS (subquery 1)
+            From wanted AS w (table 2)
+              FullScan (scan: the table's keys)
+            Subquery 1 (run once per row, to its end)
+              Project d.year
+                Filter d.maker = c.maker AND d.year = w.year
+                  From computers AS d (table 1)
+                    FullScan (scan: the table's keys)
+ c.maker
+-----------
+ commodore
+(1 row)
+rows visited: 275
+```]
+
+The plan is the one of the double `NOT EXISTS`, with a projection, and it reads the same 275 records.
+
+In yabiir-sql, `NOT IN` and `NOT EXISTS` are always the same test, because every attribute of every row
+has a value. In SQL they aren't. A `NULL` among the subquery's values makes `year <> NULL` unknown for
+every year, so `year NOT IN (…)` is never true and the query returns nothing, while `NOT EXISTS`
+returns what it did before. That's the trap of @app-bags. It also means a SQL planner can run `NOT IN`
+as an anti-join only when it knows neither side holds a `NULL`.
+
 == An empty list
 
 With both rows deleted from `wanted`, every maker is the answer, both ways:
@@ -203,14 +284,14 @@ time is one run, and varies from run to run. The counts don't.]
 
 #output(title: "$ division-cost DIR")[```
 store     rows query        answer       read        ms
-hashed      36 divide            6         84       0.2
-hashed      36 not exists        6       4578       8.2
-hashed     366 divide           66        744       1.3
-hashed     366 not exists       66     408828     810.6
-sorted      36 divide            6         38       0.2
-sorted      36 not exists        6       2700       6.3
-sorted     366 divide           66        368       1.8
-sorted     366 not exists       66     269010     690.6
+hashed      36 divide            6         84       0.1
+hashed      36 not exists        6       4578       3.7
+hashed     366 divide           66        744       0.4
+hashed     366 not exists       66     408828     225.1
+sorted      36 divide            6         38       0.0
+sorted      36 not exists        6       2700       1.6
+sorted     366 divide           66        368       0.2
+sorted     366 not exists       66     269010     171.7
 ```]
 
 In a sorted store, `DIVIDE BY` reads each table once: $n + m$ records, with `m` the size of `wanted`.
@@ -239,13 +320,14 @@ That's division: "for all", as an operator, and as SQL spells it without one.
    `NOT EXISTS`.],
   [A correlated subquery names attributes of the query around it, and runs once for each of that
    query's rows.],
+  [`IN (subquery)` is `EXISTS` with an equality; `NOT IN` is `NOT EXISTS` only where there are no
+   nulls, as in yabiir-sql.],
   [Dividing by an empty relation returns every candidate, because "for all" of nothing is true.],
   [Measured: at 366 rows, `DIVIDE BY` reads 368 records and the double `NOT EXISTS` reads 269,010. The
    first grows with `n`, the second with `n²`.],
 )
 
 #todo(
-  [`IN (subquery)` and `NOT IN`, and why `NOT IN` is the one @app-bags warns about.],
   [A subquery in `FROM`, so the algebra's expression for ÷ runs as written.],
   [Check what SQL implementations make of the double `NOT EXISTS`: whether any recognizes it as division.],
 )

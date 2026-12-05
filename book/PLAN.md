@@ -228,7 +228,8 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   `[NOT] EXISTS` subqueries that name the rows around them (run once per row, to the end), and a
   non-SQL `DIVIDE BY` between two queries (sort, then one pass over the groups). Measured in
   `book/code/ch13/`: at 366 rows, 368 records for `DIVIDE BY` against 269,010 for the double
-  `NOT EXISTS`. No `IN`, no subquery in `FROM`.
+  `NOT EXISTS`. `[NOT] IN (subquery)` (2026-12-05) is `[NOT] EXISTS` with the equality added, so
+  Chapter 14's planner takes it too; `IN (literals)` is `OR`. No subquery in `FROM`.
 - **Then:** Chapter 14, *Semi-joins and Anti-joins*, drafted (2026-12-04). An `EXISTS` whose only
   tests on the rows around it are equalities runs as a lookup (the subquery's key) or once into a hash
   set; anything else still runs per row. `--join=product` turns it off, and Chapter 13's programs are

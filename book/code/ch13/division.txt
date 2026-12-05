@@ -105,6 +105,63 @@ plan:
 (1 row)
 rows visited: 275
 
+$ sql DIR "SELECT key FROM computers WHERE year IN (SELECT year FROM wanted)" --sorted
+plan:
+  Project computers.key
+    Filter EXISTS (subquery 1)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+      Subquery 1 (run once per row, to its end)
+        Project wanted.year
+          Filter wanted.year = computers.year
+            From wanted (table 2)
+              FullScan (scan: the table's keys)
+ computers.key
+---------------
+ amiga
+ apple-ii
+ atari-st
+ pet
+(4 rows)
+rows visited: 33
+
+$ sql DIR "SELECT key FROM computers WHERE year IN (1977, 1985)" --sorted
+plan:
+  Project computers.key
+    Filter (computers.year = 1977 OR computers.year = 1985)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+ computers.key
+---------------
+ amiga
+ apple-ii
+ atari-st
+ pet
+(4 rows)
+rows visited: 11
+
+$ sql DIR "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE w.year NOT IN (SELECT d.year FROM computers d WHERE d.maker = c.maker))" --sorted
+plan:
+  Distinct
+    Project c.maker
+      Filter NOT EXISTS (subquery 1)
+        From computers AS c (table 1)
+          FullScan (scan: the table's keys)
+        Subquery 1 (run once per row, to its end)
+          Filter NOT EXISTS (subquery 1)
+            From wanted AS w (table 2)
+              FullScan (scan: the table's keys)
+            Subquery 1 (run once per row, to its end)
+              Project d.year
+                Filter d.maker = c.maker AND d.year = w.year
+                  From computers AS d (table 1)
+                    FullScan (scan: the table's keys)
+ c.maker
+-----------
+ commodore
+(1 row)
+rows visited: 275
+
 $ sql DIR "SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted" --sorted
 plan:
   Divide (each group of the left side against the right)
@@ -153,11 +210,11 @@ $ division-cost DIR
 SELECT maker, year FROM computers DIVIDE BY SELECT year FROM wanted
 SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE NOT EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))
 store     rows query        answer       read        ms
-hashed      36 divide            6         84       0.2
-hashed      36 not exists        6       4578       8.2
-hashed     366 divide           66        744       1.3
-hashed     366 not exists       66     408828     810.6
-sorted      36 divide            6         38       0.2
-sorted      36 not exists        6       2700       6.3
-sorted     366 divide           66        368       1.8
-sorted     366 not exists       66     269010     690.6
+hashed      36 divide            6         84       0.1
+hashed      36 not exists        6       4578       3.7
+hashed     366 divide           66        744       0.4
+hashed     366 not exists       66     408828     225.1
+sorted      36 divide            6         38       0.0
+sorted      36 not exists        6       2700       1.6
+sorted     366 divide           66        368       0.2
+sorted     366 not exists       66     269010     171.7

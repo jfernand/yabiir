@@ -151,6 +151,14 @@ pub enum Predicate {
         negated: bool,
         query: Box<Product>,
     },
+    /// `field [NOT] IN (subquery)`: whether the subquery's one attribute
+    /// has the row's value of `field`. It's `[NOT] EXISTS` of the subquery
+    /// with an equality to `field` added.
+    In {
+        field: String,
+        negated: bool,
+        query: Box<Product>,
+    },
     /// Alternatives, any of which a row can pass: each is tests joined by
     /// `AND`.
     Or(Vec<Vec<Predicate>>),
@@ -164,6 +172,15 @@ impl Predicate {
         match self {
             Predicate::Compare(c) => Predicate::Compare(c.negated()),
             Predicate::Exists { negated, query } => Predicate::Exists {
+                negated: !negated,
+                query,
+            },
+            Predicate::In {
+                field,
+                negated,
+                query,
+            } => Predicate::In {
+                field,
                 negated: !negated,
                 query,
             },
@@ -388,11 +405,22 @@ fn predicate(p: &mut Parser) -> Result<Predicate, ParseError> {
             _ => Predicate::Or(alternatives),
         });
     }
+    if let Some(predicate) = membership(p)? {
+        return Ok(predicate);
+    }
     if !p.is_word("EXISTS") {
         return Ok(Predicate::Compare(comparison(p)?));
     }
-    let negated = false;
     p.advance();
+    let query = subquery(p)?;
+    Ok(Predicate::Exists {
+        negated: false,
+        query,
+    })
+}
+
+/// `(select)`.
+fn subquery(p: &mut Parser) -> Result<Box<Product>, ParseError> {
     if *p.peek() != Token::LeftParen {
         return Err(p.error("'('"));
     }
@@ -402,7 +430,56 @@ fn predicate(p: &mut Parser) -> Result<Predicate, ParseError> {
         return Err(p.error("')'"));
     }
     p.advance();
-    Ok(Predicate::Exists { negated, query })
+    Ok(query)
+}
+
+/// `field [NOT] IN (select)`, or `field [NOT] IN (literal {, literal})`,
+/// which is the equalities joined by `OR`. `None` if the next tokens aren't
+/// a field and `IN`.
+fn membership(p: &mut Parser) -> Result<Option<Predicate>, ParseError> {
+    let word = |at: usize, w: &str| matches!(p.tokens.get(at), Some((_, Token::Word(x))) if x == w);
+    let not = word(p.next + 1, "NOT");
+    if !matches!(p.peek(), Token::Word(_)) || !word(p.next + 1 + usize::from(not), "IN") {
+        return Ok(None);
+    }
+    let field = table::name(p, "a field")?;
+    p.next += 1 + usize::from(not);
+    let predicate = if matches!(p.tokens.get(p.next + 1), Some((_, Token::Word(w))) if w == "SELECT")
+    {
+        Predicate::In {
+            field,
+            negated: false,
+            query: subquery(p)?,
+        }
+    } else {
+        if *p.peek() != Token::LeftParen {
+            return Err(p.error("'('"));
+        }
+        p.advance();
+        let mut alternatives = vec![vec![equals(&field, table::literal(p)?)]];
+        while *p.peek() == Token::Comma {
+            p.advance();
+            alternatives.push(vec![equals(&field, table::literal(p)?)]);
+        }
+        if *p.peek() != Token::RightParen {
+            return Err(p.error("',' or ')'"));
+        }
+        p.advance();
+        match alternatives.as_mut_slice() {
+            [one] => one
+                .pop()
+                .expect("one"),
+            _ => Predicate::Or(alternatives),
+        }
+    };
+    Ok(Some(if not { predicate.negated() } else { predicate }))
+}
+
+fn equals(field: &str, value: Datum) -> Predicate {
+    Predicate::Compare(Comparison {
+        field: field.to_string(),
+        against: Against::Literal(Test::Equals(value)),
+    })
 }
 
 /// A `SELECT`: of one table, when it reads one under its own name and tests
@@ -1176,6 +1253,37 @@ impl<'a> Database<'a> {
             Predicate::Compare(c) => c,
             Predicate::Exists { negated, query } => {
                 let plan = self.product(query, &env)?;
+                return Ok(self.exists(*negated, plan, ordered));
+            }
+            Predicate::In {
+                field,
+                negated,
+                query,
+            } => {
+                let index = find(field)?;
+                let mut plan = self.product(query, &env)?;
+                let width = plan
+                    .columns
+                    .len();
+                let given = match &plan.project {
+                    Some(project) => project.clone(),
+                    None => (0..width).collect(),
+                };
+                let [one] = given[..] else {
+                    return Err(Error::NotOneAttribute(given.len()));
+                };
+                if plan.columns[one].1 != env[index].1 {
+                    return Err(Error::DifferentDomains {
+                        left: env[index]
+                            .0
+                            .clone(),
+                        right: plan.columns[one]
+                            .0
+                            .clone(),
+                    });
+                }
+                plan.filters
+                    .push(Filter::Compare(one, Check::Attribute(width + index)));
                 return Ok(self.exists(*negated, plan, ordered));
             }
             Predicate::Or(alternatives) => {
@@ -4378,6 +4486,138 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn in_and_not_in_agree_with_rust_under_every_join() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE computers (maker TEXT, year INTEGER)").unwrap();
+            run(&db, "CREATE TABLE wanted (year INTEGER)").unwrap();
+            let computers: Vec<(String, String, i64)> = (0..24)
+                .map(|i| {
+                    (
+                        format!("k{i:02}"),
+                        format!("m{}", i % 5),
+                        1977 + (i * 5) % 9,
+                    )
+                })
+                .collect();
+            for (k, m, y) in &computers {
+                run(
+                    &db,
+                    &format!("INSERT INTO computers VALUES ('{k}', '{m}', {y})"),
+                )
+                .unwrap();
+            }
+            let wanted = [1977, 1980, 1980, 1984];
+            for (i, y) in wanted
+                .iter()
+                .enumerate()
+            {
+                run(&db, &format!("INSERT INTO wanted VALUES ('w{i}', {y})")).unwrap();
+            }
+            type Pred = Box<dyn Fn(&(String, String, i64)) -> bool>;
+            let years_of = |m: &str| -> Vec<i64> {
+                computers
+                    .iter()
+                    .filter(|c| c.1 != m)
+                    .map(|c| c.2)
+                    .collect()
+            };
+            let others: Vec<(String, Vec<i64>)> = (0..5)
+                .map(|m| (format!("m{m}"), years_of(&format!("m{m}"))))
+                .collect();
+            let shared = others.clone();
+            let cases: Vec<(&str, Pred)> = vec![
+                (
+                    "SELECT key FROM computers WHERE year IN (SELECT year FROM wanted)",
+                    Box::new(move |c| wanted.contains(&c.2)),
+                ),
+                (
+                    "SELECT key FROM computers WHERE year NOT IN (SELECT year FROM wanted)",
+                    Box::new(move |c| !wanted.contains(&c.2)),
+                ),
+                (
+                    "SELECT key FROM computers WHERE NOT year IN (SELECT year FROM wanted WHERE year > 1977)",
+                    Box::new(|c| ![1980, 1984].contains(&c.2)),
+                ),
+                (
+                    "SELECT key FROM computers WHERE year IN (1977, 1985) OR maker IN ('m1')",
+                    Box::new(|c| [1977, 1985].contains(&c.2) || c.1 == "m1"),
+                ),
+                (
+                    "SELECT key FROM computers WHERE year NOT IN (1977, 1985) AND maker NOT IN ('m1', 'm2')",
+                    Box::new(|c| {
+                        ![1977, 1985].contains(&c.2) && !["m1", "m2"].contains(&c.1.as_str())
+                    }),
+                ),
+                (
+                    "SELECT c.key FROM computers c WHERE c.year IN \
+                     (SELECT d.year FROM computers d WHERE d.maker <> c.maker)",
+                    Box::new(move |c| {
+                        others
+                            .iter()
+                            .any(|(m, ys)| *m == c.1 && ys.contains(&c.2))
+                    }),
+                ),
+                (
+                    "SELECT c.key FROM computers c WHERE c.year NOT IN \
+                     (SELECT d.year FROM computers d WHERE d.maker <> c.maker)",
+                    Box::new(move |c| {
+                        shared
+                            .iter()
+                            .any(|(m, ys)| *m == c.1 && !ys.contains(&c.2))
+                    }),
+                ),
+            ];
+            let methods = [
+                None,
+                Some(JoinMethod::Product),
+                Some(JoinMethod::Lookup),
+                Some(JoinMethod::Merge),
+                Some(JoinMethod::Hash),
+            ];
+            for method in methods {
+                let db = match method {
+                    Some(m) => Database::open(&store)
+                        .unwrap()
+                        .with_join(m),
+                    None => Database::open(&store).unwrap(),
+                };
+                for (text, expected) in &cases {
+                    let mut want: Vec<String> = computers
+                        .iter()
+                        .filter(|c| expected(c))
+                        .map(|c| {
+                            c.0.clone()
+                        })
+                        .collect();
+                    want.sort();
+                    assert_eq!(rows(&db, text), want, "{text} with {method:?}");
+                }
+            }
+            assert!(matches!(
+                run(
+                    &db,
+                    "SELECT key FROM computers WHERE year IN (SELECT * FROM wanted)"
+                ),
+                Err(Error::NotOneAttribute(2))
+            ));
+            assert!(matches!(
+                run(
+                    &db,
+                    "SELECT key FROM computers WHERE maker IN (SELECT year FROM wanted)"
+                ),
+                Err(Error::DifferentDomains { .. })
+            ));
+            assert!(matches!(
+                run(&db, "SELECT key FROM computers WHERE year IN ('m1')"),
+                Err(Error::Domain { .. })
+            ));
         }
     }
 }

@@ -213,6 +213,10 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   semi-joins, by records read, from exact row counts (`Engine::count`, a walk of the keydir that
   reads no record). A `get` counts as 2 records, a sort as 1 per row. No plan in the book changes;
   Chapter 11 shows a join turning to a lookup when ten consoles are added (5 records against 17).
+  Later (2026-12-04): hash join (`Join::Hash`, `--join=hash`): the smaller side into a hash table,
+  the other read once in its order. The planner takes it for an equality with no key in a hashed
+  store, and by cost in a sorted one (both tables plus the smaller); Chapter 11's sort-merge example
+  is now a hash join, and `join-cost` measures it.
 
 ### 8. ÷ — Division
 

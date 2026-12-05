@@ -99,7 +99,7 @@ pairing rows instead of keeping or dropping them.
 
 When neither attribute is a key, neither side arrives in order, and both are sorted first:
 
-#output(title: "$ sql DIR \"SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker\" --sorted", size: 6.8pt)[```
+#output(title: "$ sql DIR \"SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker\" --sorted --join=merge", size: 6.8pt)[```
 plan:
   Project computers.key, consoles.key
     Join computers.maker = consoles.maker (merge)
@@ -123,18 +123,51 @@ There's no lookup for this one: neither side has a key that the equality names.
 error: a lookup join needs the key of one table: neither attribute is a key
 ```]
 
+== Hash join
+
+The sorts are there only to bring equal values together, and a hash table does that without an
+order. Read one side and put each row in a hash table, under its value of the joined attribute. Then
+read the other side once, and pair each row with the rows under its value:
+
+#output(title: "$ sql DIR \"SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker\" --sorted", size: 6.8pt)[```
+plan:
+  Project computers.key, consoles.key
+    Join computers.maker = consoles.maker (hash: consoles into a hash table)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+      From consoles (table 2)
+        FullScan (scan: the table's keys)
+ computers.key | consoles.key
+---------------+--------------
+ atari-800     | atari-2600
+ c64           | c64
+(2 rows)
+rows visited: 7
+```]
+
+The same seven records as the merge, and no sort. The smaller table goes in the hash table, here the
+three consoles, because the table has to fit in memory. The other side can be any size, since it's
+read once and never held. The rows come out in the order of that side, here the computers' keys.
+
+A hash join needs no key and no order, so it works for any equality. It can't do a θ-join on `<`,
+which a hash can't answer and an order can. It's younger than the other two: System R had only the
+nested loop and the merge @selinger1979, and hash joins came with the main-memory work of the 1980s
+@dewitt1984.
+
 == Choosing one
 
 What the equality names decides which methods are possible. A lookup needs a key on the inner side.
-A merge always works, but sorts a side that isn't a key in a sorted store. In a hashed store every
-scan is a fold over the whole store, so a lookup, which folds once, is always the cheaper, and the
-planner takes it whenever there's a key, and merges otherwise.
+A merge and a hash join always work, but a merge sorts a side that isn't a key in a sorted store. In
+a hashed store every scan is a fold over the whole store, so a lookup, which folds once, is always the
+cheaper, and the planner takes it whenever there's a key. Without one it takes the hash join, since a
+merge there sorts both sides.
 
 In a sorted store it weighs the two by the records each would read. A lookup reads its outer table,
 and does a `get` for each row, counted as two records: a probe of the keydir and a read from
 anywhere in the log, against the next record of a range. A merge reads both tables, and a side that
-isn't in key order costs one more record per row for its sort. A tie goes to the lookup. For key =
-key the lookup can go either way, and the smaller table goes outside.
+isn't in key order costs one more record per row for its sort. A hash join reads both tables, and
+putting the smaller in the hash table costs one more record per row of it. A tie goes to the lookup,
+then the merge. For key = key the lookup can go either way, and the smaller table goes outside.
 
 Both need the size of each table. A disk-based database keeps statistics for that, gathered now and
 then, and so out of date by the time they're used. A Bitcask has every key in memory, so the planner
@@ -228,32 +261,39 @@ leaf's plan.
 == What they cost
 
 `a` has `n` rows, each naming one row of `b` by its key, so every method returns `n`
-rows:#footnote[The program is #repo("book/code/ch11/src/bin/join-cost.rs"). Lookup and merge times
+rows:#footnote[The program is #repo("book/code/ch11/src/bin/join-cost.rs"). Lookup, merge and hash times
 are the median of five runs, the product's is one run. The counts are exact; the times vary from
 run to run.]
 
 #output(title: "$ join-cost DIR")[```
 SELECT a.key, b.v FROM a, b WHERE a.ref = b.key
 store        n method         read        ms
-hashed    1000 lookup         3004       2.4
-hashed    1000 merge          4008       3.1
-hashed    1000 product     2006004    1328.3
-hashed   10000 lookup        30004      27.1
-hashed   10000 merge         40008      36.0
-sorted    1000 lookup         2000       1.8
-sorted    1000 merge          2000       1.6
-sorted    1000 product     1001000     786.1
-sorted   10000 lookup        20000      20.9
-sorted   10000 merge         20000      17.0
+hashed    1000 lookup         3004       6.1
+hashed    1000 merge          4008       7.5
+hashed    1000 hash           4008       6.7
+hashed    1000 product     2006004    3344.8
+hashed   10000 lookup        30004      63.5
+hashed   10000 merge         40008      89.8
+hashed   10000 hash          40008      92.9
+sorted    1000 lookup         2000       4.9
+sorted    1000 merge          2000       3.8
+sorted    1000 hash           2000       4.2
+sorted    1000 product     1001000    2711.2
+sorted   10000 lookup        20000      48.7
+sorted   10000 merge         20000      43.9
+sorted   10000 hash          20000      71.4
 ```]
 
-The product isn't run at 10,000 rows: at `n + n²` records it would read a hundred million. Lookup and
-merge both grow linearly. Ten times the rows is ten times the records, and about ten times the time.
+The product isn't run at 10,000 rows: at `n + n²` records it would read a hundred million. The other
+three grow linearly. Ten times the rows is ten times the records, and, give or take the noise, ten
+times the time.
 
-In a sorted store the two read the same 2`n` records. Lookup reads `a`, then `n` rows of `b` by key.
+In a sorted store all three read the same 2`n` records. Lookup reads `a`, then `n` rows of `b` by key.
 Merge reads `a` and all of `b`, then sorts `a` by `ref`, and `b` is already in order. In a hashed
-store, every scan is a fold over the whole store, `2n + 4` records. The lookup folds once and the
-merge twice, so the merge reads more, and sorts both sides as well.
+store, every scan is a fold over the whole store, `2n + 4` records. The lookup folds once, and the
+merge and the hash join twice, so they read more. The hash join sorts nothing, and the merge here
+sorts only `a`, since `b` is joined on its key: at these sizes the two take about the same time. The
+times are noisier than the counts, because the machine was busy.
 
 Compared with the product, at 1,000 rows each, the lookup reads 2,000 records instead of a million,
 and takes milliseconds instead of most of a second.
@@ -266,6 +306,8 @@ That's a join: σ over ×, computed without building ×.
    the other's key.],
   [A merge join walks both tables in order of the joined attributes. A sorted store gives that
    order for free when they're keys; otherwise each side is sorted first.],
+  [A hash join puts the smaller table in a hash table on the joined attribute and reads the other
+   once. It needs no key and no order, only an equality.],
   [An equi-join drops a row whose foreign key matches nothing, and nothing yet stops such a row from
    being written.],
   [In a sorted store the planner picks the method that reads fewer records, from row counts the
@@ -276,7 +318,6 @@ That's a join: σ over ×, computed without building ×.
 )
 
 #todo(
-  [A hash join, which needs no key and no order.],
   [Joins of three or more tables, and choosing their order.],
   [More than one test pushed into a table, which needs a leaf to take more than one condition.],
 )

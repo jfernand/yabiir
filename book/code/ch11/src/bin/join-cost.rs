@@ -33,7 +33,7 @@ fn measure(dir: &Path, key_order: KeyOrder, n: usize) {
         KeyOrder::Hashed => "hashed",
         KeyOrder::Sorted => "sorted",
     };
-    for method in [JoinMethod::Lookup, JoinMethod::Merge, JoinMethod::Product] {
+    for method in [JoinMethod::Lookup, JoinMethod::Merge, JoinMethod::Hash, JoinMethod::Product] {
         if method == JoinMethod::Product && n > 1000 {
             continue;
         }

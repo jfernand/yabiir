@@ -50,9 +50,9 @@ plan:
         Get computers.maker (get: one lookup per row)
  computers.key | makers.since
 ---------------+--------------
- atari-800     | 1972
- c64           | 1954
  apple-ii      | 1976
+ c64           | 1954
+ atari-800     | 1972
 (3 rows)
 rows visited: 19
 
@@ -138,7 +138,7 @@ plan:
 (1 row)
 rows visited: 7
 
-$ sql DIR "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted
+$ sql DIR "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted --join=merge
 plan:
   Project computers.key, consoles.key
     Join computers.maker = consoles.maker (merge)
@@ -148,6 +148,21 @@ plan:
       Sort by consoles.maker
         From consoles (table 2)
           FullScan (scan: the table's keys)
+ computers.key | consoles.key
+---------------+--------------
+ atari-800     | atari-2600
+ c64           | c64
+(2 rows)
+rows visited: 7
+
+$ sql DIR "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted
+plan:
+  Project computers.key, consoles.key
+    Join computers.maker = consoles.maker (hash: consoles into a hash table)
+      From computers (table 1)
+        FullScan (scan: the table's keys)
+      From consoles (table 2)
+        FullScan (scan: the table's keys)
  computers.key | consoles.key
 ---------------+--------------
  atari-800     | atari-2600
@@ -241,13 +256,17 @@ rows visited: 5
 $ join-cost DIR
 SELECT a.key, b.v FROM a, b WHERE a.ref = b.key
 store        n method         read        ms
-hashed    1000 lookup         3004       2.4
-hashed    1000 merge          4008       3.1
-hashed    1000 product     2006004    1328.3
-hashed   10000 lookup        30004      27.1
-hashed   10000 merge         40008      36.0
-sorted    1000 lookup         2000       1.8
-sorted    1000 merge          2000       1.6
-sorted    1000 product     1001000     786.1
-sorted   10000 lookup        20000      20.9
-sorted   10000 merge         20000      17.0
+hashed    1000 lookup         3004       6.1
+hashed    1000 merge          4008       7.5
+hashed    1000 hash           4008       6.7
+hashed    1000 product     2006004    3344.8
+hashed   10000 lookup        30004      63.5
+hashed   10000 merge         40008      89.8
+hashed   10000 hash          40008      92.9
+sorted    1000 lookup         2000       4.9
+sorted    1000 merge          2000       3.8
+sorted    1000 hash           2000       4.2
+sorted    1000 product     1001000    2711.2
+sorted   10000 lookup        20000      48.7
+sorted   10000 merge         20000      43.9
+sorted   10000 hash          20000      71.4

@@ -1,14 +1,14 @@
 //! One SQL statement against a yabiir store that holds tables, with foreign
 //! keys.
 //!
-//! usage: sql <store-dir> <statement> [--sorted] [--join=product|lookup|merge]
+//! usage: sql <store-dir> <statement> [--sorted] [--join=product|lookup|merge|hash]
 
 use yabiir::{Bitcask, Engine, KeyOrder, Options};
 use yabiir_sql::catalog::{self, Database, JoinMethod, Outcome, Statement};
 use yabiir_sql::table::Rows;
 
 fn main() {
-    let usage = "usage: sql <store-dir> <statement> [--sorted] [--join=product|lookup|merge]";
+    let usage = "usage: sql <store-dir> <statement> [--sorted] [--join=product|lookup|merge|hash]";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (dir, text) = match args.as_slice() {
         [dir, text, ..] => (dir, text),
@@ -22,6 +22,7 @@ fn main() {
             "--join=product" => join = Some(JoinMethod::Product),
             "--join=lookup" => join = Some(JoinMethod::Lookup),
             "--join=merge" => join = Some(JoinMethod::Merge),
+            "--join=hash" => join = Some(JoinMethod::Hash),
             _ => panic!("{usage}"),
         }
     }

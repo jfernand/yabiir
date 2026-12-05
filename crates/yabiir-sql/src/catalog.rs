@@ -555,6 +555,9 @@ pub enum JoinMethod {
     /// Both tables in the order of the attributes the equality names,
     /// walked together. A side not already in that order is sorted.
     Merge,
+    /// One table into a hash table on its attribute of the equality, and
+    /// the other read once, each row looking its value up.
+    Hash,
 }
 
 /// What a statement did.
@@ -930,6 +933,10 @@ impl<'a> Database<'a> {
             attributes: [a, b],
             sort: [!(sorted && a_is_key), !(sorted && b_is_key)],
         };
+        let hash = |build: usize| Join::Hash {
+            attributes: [a, b],
+            build,
+        };
         let lookup = if b_is_key {
             Some(Join::Lookup {
                 inner: 1,
@@ -947,9 +954,17 @@ impl<'a> Database<'a> {
             Some(JoinMethod::Product) => Ok(Join::Nested),
             Some(JoinMethod::Merge) => Ok(merge),
             Some(JoinMethod::Lookup) => lookup.ok_or(Error::NoLookup),
-            None if !sorted => Ok(lookup.unwrap_or(merge)),
+            Some(JoinMethod::Hash) => {
+                let n = [self.rows(&leaves[0]), self.rows(&leaves[1])];
+                Ok(hash(usize::from(n[1] < n[0])))
+            }
+            // A merge sorts both sides here, and a hash join neither.
+            None if !sorted => {
+                let n = [self.rows(&leaves[0]), self.rows(&leaves[1])];
+                Ok(lookup.unwrap_or(hash(usize::from(n[1] < n[0]))))
+            }
             None => {
-                // In a sorted store, the cheaper by records read: a lookup
+                // In a sorted store, the cheapest by records read: a lookup
                 // reads its outer table and does a get per row; a merge reads
                 // both tables, and sorting a side not in key order costs
                 // about one more record per row. A tie goes to the lookup.
@@ -973,12 +988,20 @@ impl<'a> Database<'a> {
                         if is_key { rows } else { 2.0 * rows }
                     })
                     .sum::<f64>();
+                // A hash join reads both tables, and putting the smaller in
+                // the hash table costs about a record per row.
+                let build = usize::from(n[1] < n[0]);
+                let hash_cost = (n[0] + n[1] + n[build]) as f64;
+                let mut best = (merge_cost, merge);
+                if hash_cost < best.0 {
+                    best = (hash_cost, hash(build));
+                }
                 Ok(match lookups {
-                    Some((cost, inner)) if cost <= merge_cost => Join::Lookup {
+                    Some((cost, inner)) if cost <= best.0 => Join::Lookup {
                         inner,
                         outer_attribute: if inner == 1 { a } else { b },
                     },
-                    _ => merge,
+                    _ => best.1,
                 })
             }
         }
@@ -1410,6 +1433,7 @@ impl<'a> Database<'a> {
             == 1
             && own == [0]
             && !nested
+            && self.join != Some(JoinMethod::Hash)
         {
             plan.filters = rest;
             // A merge reads every row of the subquery's table once; a lookup
@@ -1422,7 +1446,7 @@ impl<'a> Database<'a> {
                 Some(JoinMethod::Lookup) => Semi::Lookup { probe: probe[0] },
                 _ if merge => Semi::Merge,
                 Some(JoinMethod::Merge) | None => Semi::Lookup { probe: probe[0] },
-                Some(JoinMethod::Product) => unreachable!("handled above"),
+                Some(JoinMethod::Product | JoinMethod::Hash) => unreachable!("handled above"),
             }
         } else {
             plan.filters = rest;
@@ -1605,6 +1629,45 @@ impl<'a> Database<'a> {
         Ok((rows, visited))
     }
 
+    /// A hash join: side `build` into a hash table on its attribute, then
+    /// each row of the other side paired with the rows of its value. The
+    /// rows come out in the order of the other side.
+    fn run_hash(
+        &self,
+        plan: &ProductPlan,
+        attributes: [usize; 2],
+        build: usize,
+    ) -> Result<(Vec<Vec<Datum>>, usize), Error> {
+        let probe = 1 - build;
+        let built = self.run_leaf(&plan.leaves[build])?;
+        let at = attributes[build] - plan.offset(build);
+        let mut table: std::collections::HashMap<Datum, Vec<Vec<Datum>>> =
+            std::collections::HashMap::new();
+        for row in built.rows {
+            table
+                .entry(row[at].clone())
+                .or_default()
+                .push(row);
+        }
+        let probed = self.run_leaf(&plan.leaves[probe])?;
+        let at = attributes[probe] - plan.offset(probe);
+        let mut rows = Vec::new();
+        for row in &probed.rows {
+            for other in table
+                .get(&row[at])
+                .into_iter()
+                .flatten()
+            {
+                rows.push(if build == 1 {
+                    [row.clone(), other.clone()].concat()
+                } else {
+                    [other.clone(), row.clone()].concat()
+                });
+            }
+        }
+        Ok((rows, built.visited + probed.visited))
+    }
+
     /// The product's rows, with `outer` the row of the queries around it.
     fn run_product(&self, plan: &ProductPlan, outer: &[Datum]) -> Result<Rows, Error> {
         self.run_product_in(plan, outer, &Memo::default())
@@ -1773,6 +1836,7 @@ impl<'a> Database<'a> {
                 outer_attribute,
             } => self.run_lookup(plan, inner, outer_attribute)?,
             Join::Merge { attributes, sort } => self.run_merge(plan, attributes, sort)?,
+            Join::Hash { attributes, build } => self.run_hash(plan, attributes, build)?,
         };
         if !plan
             .filters
@@ -2464,6 +2528,12 @@ enum Join {
         attributes: [usize; 2],
         sort: [bool; 2],
     },
+    /// The two attributes of the equality, and the side, 0 or 1, put in the
+    /// hash table. The other side is read in its own order.
+    Hash {
+        attributes: [usize; 2],
+        build: usize,
+    },
 }
 
 impl ProductPlan {
@@ -2943,6 +3013,21 @@ impl ProductPlan {
                     } else {
                         leaf.explain(f, depth + 1)?;
                     }
+                }
+            }
+            Join::Hash { attributes, build } => {
+                line(
+                    f,
+                    depth,
+                    format!(
+                        "Join {} = {} (hash: {} into a hash table)",
+                        name(attributes[0]),
+                        name(attributes[1]),
+                        self.leaves[build].name()
+                    ),
+                )?;
+                for leaf in &self.leaves {
+                    leaf.explain(f, depth + 1)?;
                 }
             }
             Join::Merge { attributes, sort } => {
@@ -3570,12 +3655,12 @@ mod tests {
             (
                 "SELECT computers.key, makers.since FROM computers, makers \
                  WHERE computers.maker = makers.key",
-                vec!["c64|1954", "msx|1977"],
+                vec!["c64|1954", "msx|1977", "vic-20|1954"],
             ),
             (
                 "SELECT makers.key, computers.key FROM makers, computers \
                  WHERE makers.key = computers.maker",
-                vec!["ascii|msx", "commodore|c64"],
+                vec!["ascii|msx", "commodore|c64", "commodore|vic-20"],
             ),
             (
                 "SELECT computers.key, consoles.year FROM computers, consoles \
@@ -3589,7 +3674,13 @@ mod tests {
             ),
             (
                 "SELECT a.key, b.key FROM computers a, consoles b WHERE a.maker = b.maker",
-                vec!["c64|c64"],
+                // Two of each by commodore: every pair of them.
+                vec![
+                    "c64|amiga-cd32",
+                    "c64|c64",
+                    "vic-20|amiga-cd32",
+                    "vic-20|c64",
+                ],
             ),
         ];
         for order in ORDERS {
@@ -3597,6 +3688,16 @@ mod tests {
             let store = open(&dir, order);
             fill(&Database::open(&store).unwrap());
             let db = Database::open(&store).unwrap();
+            run(
+                &db,
+                "INSERT INTO computers VALUES ('vic-20', 'commodore', 1980)",
+            )
+            .unwrap();
+            run(
+                &db,
+                "INSERT INTO consoles VALUES ('amiga-cd32', 'commodore', 1993)",
+            )
+            .unwrap();
             run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
             for (maker, since) in [("commodore", 1954), ("nintendo", 1889), ("ascii", 1977)] {
                 run(
@@ -3610,6 +3711,7 @@ mod tests {
                 Some(JoinMethod::Product),
                 Some(JoinMethod::Lookup),
                 Some(JoinMethod::Merge),
+                Some(JoinMethod::Hash),
             ] {
                 let db = match method {
                     None => Database::open(&store).unwrap(),
@@ -3667,8 +3769,11 @@ mod tests {
                     );
                 }
             }
+            // No key, and neither side in order: a hash join sorts nothing.
             assert!(
-                no_key.contains("(merge)\n  Sort by computers.maker"),
+                no_key.starts_with(
+                    "Join computers.maker = consoles.maker (hash: computers into a hash table)"
+                ),
                 "{no_key}"
             );
             if order == KeyOrder::Hashed {

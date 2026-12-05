@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fills three tables through `sql` and runs this chapter's joins: a lookup by key, a merge of two
-# ordered scans, a sort-merge, the method forced by --join, a maker that isn't there, a test
-# moved below the product, the same join with more consoles, and the costs.
+# ordered scans, a sort-merge, a hash join, the method forced by --join, a maker that isn't there,
+# a test moved below the product, the same join with more consoles, and the costs.
 # Usage (from the repository root): book/code/ch11/run.sh <empty-scratch-dir>
 set -e
 D="$1/store"
@@ -30,6 +30,7 @@ q "$J" --join=merge
 q "$J" --sorted --join=merge
 q "$J" --sorted --join=product
 q "SELECT computers.key, consoles.year FROM computers, consoles WHERE computers.key = consoles.key" --sorted
+q "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted --join=merge
 q "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted
 q "SELECT computers.key, consoles.key FROM computers, consoles WHERE computers.maker = consoles.maker" --sorted --join=lookup
 A="SELECT first.key, second.key FROM computers first, computers second WHERE first.maker = 'atari'"

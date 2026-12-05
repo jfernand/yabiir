@@ -172,3 +172,11 @@ $ time-where DIR
 1000000 rows; each time is the median of 5 runs
 SELECT * WHERE key = 'key-0500000': 1 rows returned, 1 visited, 1.772µs
 SELECT * WHERE year = 1982: 33333 rows returned, 1000000 visited, 1.328899946s
+
+$ decode-cost DIR
+1000000 rows; each time is the median of 5 runs
+                                       total  per row
+read every value                       608ms    608ns
+read and decode every value            651ms    651ns
+SELECT * WHERE year = 1982             787ms    787ns
+decode, values already in memory        43ms     43ns

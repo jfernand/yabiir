@@ -10,3 +10,4 @@ publish = false
 [dependencies]
 yabiir = { path = "../../../crates/yabiir" }
 yabiir-sql = { path = "../../../crates/yabiir-sql" }
+crossbeam-skiplist = "0.1.3"

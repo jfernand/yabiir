@@ -205,3 +205,21 @@ $ delete-cost DIR
    1000         15.7        752.9
   10000         18.7       7700.8
  100000         22.5            -
+
+$ touch-conflicts DIR
+40000 inserts, shared between the writers; the median of 3 runs
+hold    maker  writers   inserts/s   retries/insert
+exists  own          1       99500             0.00
+exists  own          2      154606             0.00
+exists  own          4      209538             0.00
+exists  own          8      191864             0.00
+exists  same         2      162057             0.00
+exists  same         4      215293             0.00
+exists  same         8      212499             0.00
+touch   own          1       95866             0.00
+touch   own          2      151154             0.00
+touch   own          4      191964             0.00
+touch   own          8      173429             0.00
+touch   same         2      141986             0.12
+touch   same         4      143971             0.48
+touch   same         8      141240             0.87

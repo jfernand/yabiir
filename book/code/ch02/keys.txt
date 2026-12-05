@@ -31,3 +31,17 @@ $ keydir-times DIR
 keydir     put (ns)   get (ns)  open (ms)
 hashed         2401        962        478
 sorted         3653       1420       1002
+
+$ ordered-maps
+1000000 keys, scans of 100 keys, median of 3 runs
+structure      insert (ns)  get (ns)  scan 100 (ns)
+B-tree                765        619           2176
+skip list            1630       1676          12123
+sorted vector         274*       953           1286
+* pushed in any order, then sorted once
+
+kept sorted one insert at a time, ns per insert
+     keys  sorted vector    B-tree
+    10000           2067       199
+    30000           6458       202
+   100000          34867       272

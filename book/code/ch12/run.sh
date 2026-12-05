@@ -59,3 +59,5 @@ q "SELECT key FROM ports"
 echo "\$ reference-race DIR"; $B/reference-race "$1/race"
 echo
 echo "\$ delete-cost DIR"; $B/delete-cost "$1/delete-cost"
+echo
+echo "\$ touch-conflicts DIR"; $B/touch-conflicts "$1/touch"

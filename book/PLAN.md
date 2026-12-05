@@ -342,3 +342,15 @@ an extension, with grouping defined over sets so it doesn't smuggle bags back in
 | 5 | `CREATE TABLE`, `UNION` / `INTERSECT` / `EXCEPT` | tables (key prefix); catalog as a table; merge of two scans |
 | 10 | faster σ on attributes | index tables, maintained in one `write_batch` with the record (0.9) |
 | 6–8 | ×, ⋈, ÷ | nothing new |
+
+## Benchmarks on a quiet machine (2026-12-05)
+
+- Ch02 `ordered-maps`: B-tree 765/619/2176 ns (insert/get/scan 100), crossbeam skip list
+  1630/1676/12123, sorted vector 274 (bulk sort)/953/1286; a vector kept sorted costs 35 µs per
+  insert at 100k keys.
+- Ch04 `decode-cost`: read 608 ns/row, read+decode 651, query 787, decode alone 43.
+- Ch05 `merge-cost`: 72 ms with nothing dead (100k live rows), +2.6 ms per dead MB; 10 MB/s back at
+  10% dead, 261 at 90%.
+- Ch12 `touch-conflicts`: one shared maker with the touch stays at ~142k inserts/s with 0.87
+  retries/insert at 8 writers; existence check reaches ~210k. Retries counted by the hidden
+  `table::retries()`.

@@ -32,3 +32,5 @@ q "INSERT INTO store VALUES ('amiga', 'commodore', 1985)"
 q "SELECT DISTINCT maker"
 echo "\$ insert-race DIR"; $B/insert-race "$1/race"; echo
 echo "\$ time-where DIR"; $B/time-where "$1/time"
+echo
+echo "\$ decode-cost DIR"; $B/decode-cost "$1/decode"

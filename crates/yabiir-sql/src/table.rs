@@ -340,7 +340,10 @@ impl fmt::Display for Error {
             Error::UnknownTable(t) => write!(f, "no table named {t}"),
             Error::TableExists(t) => write!(f, "table {t} already exists"),
             Error::RepeatedAttribute(name) => write!(f, "there is already an attribute {name}"),
-            Error::ReadOnlyTable(t) => write!(f, "{t} is written only by CREATE TABLE, CREATE INDEX and DROP TABLE"),
+            Error::ReadOnlyTable(t) => write!(
+                f,
+                "{t} is written only by CREATE TABLE, CREATE INDEX and DROP TABLE"
+            ),
             Error::NotUnionCompatible { left, right } => {
                 write!(
                     f,
@@ -879,11 +882,7 @@ pub(crate) type KeyBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 /// The entries of the index on attribute `attribute` of table `table` whose
 /// value passes `test`, as a range of the store, if it is one.
-pub(crate) fn index_range(
-    table: i64,
-    attribute: usize,
-    test: &Test,
-) -> Option<KeyBounds> {
+pub(crate) fn index_range(table: i64, attribute: usize, test: &Test) -> Option<KeyBounds> {
     let at = |value: Option<&Datum>| {
         let mut parts = vec![
             Datum::Integer(index_id(table)),
@@ -903,8 +902,12 @@ pub(crate) fn index_range(
     Some(match test {
         Test::Equals(v) => prefix_range(&at(Some(v))),
         Test::Between(low, high) => (Bound::Included(at(Some(low))), Bound::Excluded(past(high))),
-        Test::Compare(Cmp::Less, high) => (Bound::Included(at(None)), Bound::Excluded(at(Some(high)))),
-        Test::Compare(Cmp::LessEq, high) => (Bound::Included(at(None)), Bound::Excluded(past(high))),
+        Test::Compare(Cmp::Less, high) => {
+            (Bound::Included(at(None)), Bound::Excluded(at(Some(high))))
+        }
+        Test::Compare(Cmp::LessEq, high) => {
+            (Bound::Included(at(None)), Bound::Excluded(past(high)))
+        }
         Test::Compare(Cmp::Greater, low) => (Bound::Included(past(low)), all),
         Test::Compare(Cmp::GreaterEq, low) => (Bound::Included(at(Some(low))), all),
         Test::Compare(Cmp::NotEquals, _) | Test::NotBetween(..) => return None,
@@ -1687,11 +1690,21 @@ pub struct Deleted {
 /// How many times a write starts over before it reports a conflict.
 pub(crate) const WRITE_ATTEMPTS: usize = 1000;
 
+static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times, in this process, a write has started over because a
+/// check failed. For measurements.
+#[doc(hidden)]
+pub fn retries() -> u64 {
+    RETRIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Wait before attempt `attempt + 1` of a write whose check failed. Writers
 /// that retry at once keep colliding, and one can lose every time, so each
 /// waits a random time from a range that doubles up to about a millisecond.
 pub(crate) fn back_off(attempt: usize) {
     use std::hash::{BuildHasher, RandomState};
+    RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ceiling = 1u64 << attempt.min(10);
     let micros = RandomState::new().hash_one(attempt) % ceiling;
     if micros == 0 {

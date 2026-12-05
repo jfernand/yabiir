@@ -116,3 +116,13 @@ $ space DIR
 inserted         100000     6500024           0
 after DELETE      50000     7400048           0
 after merge       50000     3250024     1900012
+
+$ merge-cost DIR
+100000 live rows; each time is the median of 3 merges
+ dead  data bytes       after   recovered    merge MB/s back
+   0%     6500024     6500024           0     72ms        0
+  10%     7222239     6500024      722215     75ms       10
+  25%     8666669     6500024     2166645     76ms       28
+  50%    13000024     6500024     6500000     91ms       71
+  75%    26000024     6500024    19500000    132ms      148
+  90%    65000024     6500024    58500000    224ms      261

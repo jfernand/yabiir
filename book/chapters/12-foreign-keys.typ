@@ -188,6 +188,37 @@ and all of them garbage for the next merge. And two inserts that name the same m
 of them retries, even though neither changes the maker. With many writers adding computers by
 `commodore`, `commodore`'s row is the one everyone writes.
 
+We measure that. Writers share 40,000 inserts, each writer naming its own maker or all of them the
+same, with the touch and with only the existence check:#footnote[The program is
+#repo("book/code/ch12/src/bin/touch-conflicts.rs"), run on an otherwise idle machine with 20 cores.
+`retries/insert` counts the times an insert started over, divided by the inserts.]
+
+#output(title: "$ touch-conflicts DIR")[```
+40000 inserts, shared between the writers; the median of 3 runs
+hold    maker  writers   inserts/s   retries/insert
+exists  own          1       99500             0.00
+exists  own          2      154606             0.00
+exists  own          4      209538             0.00
+exists  own          8      191864             0.00
+exists  same         2      162057             0.00
+exists  same         4      215293             0.00
+exists  same         8      212499             0.00
+touch   own          1       95866             0.00
+touch   own          2      151154             0.00
+touch   own          4      191964             0.00
+touch   own          8      173429             0.00
+touch   same         2      141986             0.12
+touch   same         4      143971             0.48
+touch   same         8      141240             0.87
+```]
+
+Each writer naming its own maker, the touch costs a few percent, and no insert ever starts over.
+All naming the same maker, two writers already retry one insert in eight, and eight writers nearly
+one in one. The rate stops at about 142,000 inserts a second from two writers on, where the
+existence check goes past 210,000 with four. The writers all queue on one row, and every insert that
+reads its version before another's batch goes in has to start over. Past four writers neither scales,
+since every batch goes through the one writer thread of @ch-attributes.
+
 == A table that names itself
 
 A foreign key can reference its own table. `models` records, for each computer, the one it follows:
@@ -300,8 +331,7 @@ it.
    20 µs per delete from 1,000 to 100,000 rows, against 7.7 ms by scan at 10,000.],
   [Measured: over 1,000 rounds of an insert racing a delete, 60 left a dangling row with an existence
    check, and none with the touch, at 37 more bytes per insert.],
-)
-
-#todo(
-  [Measure the touch's conflicts: many writers inserting rows that name the same maker.],
+  [Measured: writers that all name one maker conflict on its row. With eight, nearly every insert
+   starts over once, and the rate stays at about 142,000 a second where the existence check reaches
+   210,000.],
 )

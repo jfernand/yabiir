@@ -66,6 +66,43 @@ sorted         3653       1420       1002
 The sorted keydir costs about half as much again on every `put` and `get`, and twice as long to
 rebuild at open.
 
+=== Why a B-tree
+
+A B-tree isn't the only structure that keeps keys in order. A _skip list_ keeps them in a linked list
+with extra links that skip ahead, and some stores use one because readers and writers can share it
+without a lock. A _sorted vector_ is the keys in one array, found by binary search. We time all three
+outside the store, on the same million keys and with an entry the size of a keydir's:#footnote[The
+program is #repo("book/code/ch02/src/bin/ordered-maps.rs"). The skip list is the `crossbeam-skiplist`
+crate's, the B-tree is Rust's `BTreeMap`. Medians of three runs on an otherwise idle machine.]
+
+#output(title: "$ ordered-maps")[```
+1000000 keys, scans of 100 keys, median of 3 runs
+structure      insert (ns)  get (ns)  scan 100 (ns)
+B-tree                765        619           2176
+skip list            1630       1676          12123
+sorted vector         274*       953           1286
+* pushed in any order, then sorted once
+
+kept sorted one insert at a time, ns per insert
+     keys  sorted vector    B-tree
+    10000           2067       199
+    30000           6458       202
+   100000          34867       272
+```]
+
+The skip list loses at everything here: twice the B-tree's time to insert, nearly three times to get,
+and more than five times to scan, since every step of a walk follows a pointer to a node somewhere else
+in memory. What it buys, sharing without a lock, the keydir doesn't need, because one writer thread
+changes it and readers take a read lock that is rarely contended.
+
+The sorted vector scans fastest, its keys side by side in memory, and is the cheapest to build when
+every key is known at once, as when a store opens. A `get` costs more than in the B-tree: each step of
+the binary search compares against a key stored somewhere else on the heap, where the B-tree reads
+eleven keys from one node. And it can't take inserts. Keeping it sorted moves every key after the new
+one, so an insert costs time in proportion to the keys already there: 35 µs each at 100,000 keys,
+against the B-tree's 272 ns. A keydir takes an insert on every `put`, so the B-tree it is. A sorted
+vector suits keys that never change, such as those of a file written once.
+
 == Range scans
 
 Every ordered question is the same two steps: descend to a starting key in O(log n), then walk
@@ -220,15 +257,14 @@ table by something other than its key.
   [Integers are encoded big-endian with the sign bit flipped; strings end in `00`, and a `00` inside
    one is escaped.],
   [A table is a key prefix, so many tables share one sorted store.],
+  [Measured: a skip list is two to five times slower than the B-tree, and a sorted vector, fastest to
+   scan, costs time in proportion to its size for every insert.],
 )
 
-#todo(
-  [B-tree against skip list and sorted vector, here or in a later chapter.],
-)
 // chapter-status:begin
 // stage: research-done
-// revision: 4
-// body: f1c1a395d7bb
+// revision: 5
+// body: ba9547e8f52a
 // activity: 2026-11-22 | r3 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r3 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r3 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

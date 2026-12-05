@@ -198,6 +198,31 @@ Each row takes 65 bytes, and each tombstone in the batch takes 18: an 8-byte ope
 header. Merge halves the data, to exactly 65 bytes for each of the 50,000 rows left, plus the file's
 header. The hint file costs 38 bytes per row, so the store as a whole goes from 7.4 MB to 5.15 MB.
 
+=== When to merge
+
+Merge reads every record of the files it merges, and copies the ones the keydir still points at. So
+its time grows with the whole of those files, and what it gives back is only the part that's dead. We
+keep the same 100,000 live rows and put more and more replaced records beside them, then merge:#footnote[The
+program is #repo("book/code/ch05/src/bin/merge-cost.rs"), run on an otherwise idle machine.]
+
+#output(title: "$ merge-cost DIR")[```
+100000 live rows; each time is the median of 3 merges
+ dead  data bytes       after   recovered    merge MB/s back
+   0%     6500024     6500024           0     72ms        0
+  10%     7222239     6500024      722215     75ms       10
+  25%     8666669     6500024     2166645     76ms       28
+  50%    13000024     6500024     6500000     91ms       71
+  75%    26000024     6500024    19500000    132ms      148
+  90%    65000024     6500024    58500000    224ms      261
+```]
+
+A merge of a store with nothing dead takes 72 ms and gives back nothing: copying the live rows and
+writing their hints is a cost every merge pays. Each megabyte of dead records adds about 2.6 ms, the
+time to read past it. At 10% dead the merge gives back 10 MB a second of its time; at 90%, 261. A merge
+is worth running once a good share of the store is dead, and the share, not the bytes, is what to
+watch, since the same dead bytes cost more to recover from a store with more live rows beside them.
+yabiir leaves the choice to the program that calls `merge`.
+
 That's `DELETE` on a log: a few bytes that say a row is gone, and a later pass that makes it true.
 Changing a row instead of removing it writes a new record the same way, and that's @ch-update.
 
@@ -208,15 +233,13 @@ Changing a row instead of removing it writes a new record the same way, and that
   [One `delete` per row can stop halfway in a crash; one batch is applied whole or not at all.],
   [A row can change between the scan and the tombstone; a version check in the batch catches it.],
   [Disk space comes back at merge, which copies live records and drops the rest.],
-)
-
-#todo(
-  [When to merge: the cost of running it against the space it recovers.],
+  [Measured: a merge costs the copy of every live row however little it gives back, so it pays once
+   a large share of the store is dead.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 3
-// body: 0685efed4046
+// revision: 4
+// body: d6b0ab9c19a7
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; text complete, not reviewed by the author
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

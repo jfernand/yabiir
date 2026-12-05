@@ -70,7 +70,10 @@ pub enum Statement {
     /// `DROP TABLE name`.
     Drop(String),
     /// `CREATE INDEX ON table (attribute)`.
-    CreateIndex { table: String, attribute: String },
+    CreateIndex {
+        table: String,
+        attribute: String,
+    },
 }
 
 /// `CREATE TABLE name (attributes)`.
@@ -798,8 +801,16 @@ impl Table {
             .references
             .iter()
             .map(|(i, _)| *i)
-            .chain(self.indexed.iter().copied())
-            .chain(self.building.iter().copied())
+            .chain(
+                self.indexed
+                    .iter()
+                    .copied(),
+            )
+            .chain(
+                self.building
+                    .iter()
+                    .copied(),
+            )
             .collect();
         kept.sort_unstable();
         kept.dedup();
@@ -848,7 +859,10 @@ pub enum Outcome {
     Deleted(Deleted),
     Updated(Updated),
     /// The table dropped, and how many of its rows went with it.
-    Dropped { table: String, rows: usize },
+    Dropped {
+        table: String,
+        rows: usize,
+    },
     /// The index created, and how many rows it has entries for.
     Indexed {
         table: String,
@@ -1177,7 +1191,11 @@ impl<'a> Database<'a> {
         for attribute in &create.indexed {
             let i = schema.index_of(attribute)?;
             if i == 0 {
-                return Err(Error::KeyIndexed(create.table.clone()));
+                return Err(Error::KeyIndexed(
+                    create
+                        .table
+                        .clone(),
+                ));
             }
             indexed.push(i);
         }
@@ -1845,10 +1863,9 @@ impl<'a> Database<'a> {
             .store
             .key_order()
             == KeyOrder::Sorted;
-        let every = self
-            .store
-            .count(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            as f64;
+        let every =
+            self.store
+                .count(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded) as f64;
         // What reading a table once costs: a `get` for a key, the table's
         // range in a sorted store, and every record in a hashed one.
         let read: Vec<f64> = (0..n)
@@ -1942,7 +1959,10 @@ impl<'a> Database<'a> {
                         } else if key(a) {
                             est[t] * p.rows / base[u].max(1.0)
                         } else {
-                            p.rows * est[t] / base[u].max(base[t]).max(1.0)
+                            p.rows * est[t]
+                                / base[u]
+                                    .max(base[t])
+                                    .max(1.0)
                         }
                     };
                     let lookup = here
@@ -1955,9 +1975,7 @@ impl<'a> Database<'a> {
                     let build_leaf = est[t] <= p.rows;
                     let hash = read[t] + est[t].min(p.rows) + est[t].max(p.rows);
                     let (cost, e, how) = match lookup {
-                        Some((cost, e)) if cost <= hash => {
-                            (cost, e, How::Lookup { outer: e.1 })
-                        }
+                        Some((cost, e)) if cost <= hash => (cost, e, How::Lookup { outer: e.1 }),
                         _ => (
                             hash,
                             e,
@@ -1979,7 +1997,10 @@ impl<'a> Database<'a> {
                 let better = match &best[mask] {
                     None => true,
                     Some(b) => {
-                        let tie = (next.cost - b.cost).abs() <= 1e-9 * b.cost.max(1.0);
+                        let tie = (next.cost - b.cost).abs()
+                            <= 1e-9
+                                * b.cost
+                                    .max(1.0);
                         next.products < b.products
                             || (next.products == b.products
                                 && if tie {
@@ -2118,7 +2139,10 @@ impl<'a> Database<'a> {
                     .iter()
                     .any(|l| l.name() == leaf.name())
                 {
-                    return Err(Error::RepeatedSource(leaf.table.name));
+                    return Err(Error::RepeatedSource(
+                        leaf.table
+                            .name,
+                    ));
                 }
                 for (attribute, domain) in &leaf
                     .table
@@ -2214,8 +2238,11 @@ impl<'a> Database<'a> {
         };
         // Three tables or more: an order, and how each one joins the rows
         // before it.
-        let chain = (leaves.len() >= 3 && self.join.is_none())
-            .then(|| self.choose_order(&leaves, &mut filters));
+        let chain = (leaves.len() >= 3
+            && self
+                .join
+                .is_none())
+        .then(|| self.choose_order(&leaves, &mut filters));
         // A table read by key keeps its tests above the join.
         let skip: Vec<usize> = match (&chain, join) {
             (Some(chain), _) => chain
@@ -2631,7 +2658,12 @@ impl<'a> Database<'a> {
     /// division: its tests are the subquery's own, and one `NOT EXISTS` run
     /// as a hash anti-join that names the row around it. Then its other
     /// tests, and how it runs.
-    fn division(&self, width: usize, own: &[usize], rest: &[Filter]) -> Option<(Vec<Filter>, Semi)> {
+    fn division(
+        &self,
+        width: usize,
+        own: &[usize],
+        rest: &[Filter],
+    ) -> Option<(Vec<Filter>, Semi)> {
         if !own.is_empty() {
             return None;
         }
@@ -4937,7 +4969,14 @@ impl ProductPlan {
                     chain.cost
                 ),
             )?;
-            return self.explain_chain(f, depth + 1, chain, chain.steps.len());
+            return self.explain_chain(
+                f,
+                depth + 1,
+                chain,
+                chain
+                    .steps
+                    .len(),
+            );
         }
         let name = |i: usize| {
             self.columns[i]
@@ -6044,7 +6083,11 @@ mod tests {
                     expected,
                     "{order:?} {sold:?} {wanted:?}"
                 );
-                assert_eq!(rows(&db, ALGEBRA), expected, "{order:?} {sold:?} {wanted:?}");
+                assert_eq!(
+                    rows(&db, ALGEBRA),
+                    expected,
+                    "{order:?} {sold:?} {wanted:?}"
+                );
                 // Variants of the division, against each subquery run per row.
                 let per_row = Database::open(&store)
                     .unwrap()
@@ -6063,7 +6106,13 @@ mod tests {
                     let Statement::Query(q) = parse(text).unwrap() else {
                         unreachable!()
                     };
-                    assert!(db.plan(&q).unwrap().to_string().contains("division:"), "{text}");
+                    assert!(
+                        db.plan(&q)
+                            .unwrap()
+                            .to_string()
+                            .contains("division:"),
+                        "{text}"
+                    );
                     assert_eq!(rows(&db, text), rows(&per_row, text), "{order:?} {text}");
                 }
             }
@@ -6135,7 +6184,10 @@ mod tests {
                 }
             }
             assert_eq!(
-                rows(&db, "SELECT * FROM (SELECT maker FROM computers WHERE year = 1984) x"),
+                rows(
+                    &db,
+                    "SELECT * FROM (SELECT maker FROM computers WHERE year = 1984) x"
+                ),
                 ["apple"]
             );
             // A lookup isn't possible on a subquery, so forcing one fails.
@@ -6148,7 +6200,10 @@ mod tests {
                 Err(Error::RepeatedAttribute(a)) if a == "key"
             ));
             assert!(matches!(
-                run(&db, "SELECT * FROM (SELECT maker FROM computers) x, (SELECT maker FROM consoles) x"),
+                run(
+                    &db,
+                    "SELECT * FROM (SELECT maker FROM computers) x, (SELECT maker FROM consoles) x"
+                ),
                 Err(Error::RepeatedSource(_))
             ));
             for bad in [
@@ -6501,7 +6556,12 @@ mod tests {
         ] {
             run(db, text).unwrap();
         }
-        for (k, r) in [("us", "america"), ("uk", "europe"), ("jp", "asia"), ("de", "europe")] {
+        for (k, r) in [
+            ("us", "america"),
+            ("uk", "europe"),
+            ("jp", "asia"),
+            ("de", "europe"),
+        ] {
             run(db, &format!("INSERT INTO countries VALUES ('{k}', '{r}')")).unwrap();
         }
         let countries = ["us", "uk", "jp", "de", "us", "jp"];
@@ -6511,7 +6571,10 @@ mod tests {
         {
             run(
                 db,
-                &format!("INSERT INTO makers VALUES ('m{i}', '{c}', {})", 1950 + 5 * i),
+                &format!(
+                    "INSERT INTO makers VALUES ('m{i}', '{c}', {})",
+                    1950 + 5 * i
+                ),
             )
             .unwrap();
         }
@@ -6928,8 +6991,15 @@ mod tests {
 
     /// The entries of the index on attribute `i` of `table`, and what the
     /// rows say they should be, as (value, key) pairs.
-    fn index_and_rows(db: &Database, store: &Engine, table: &str, i: usize) -> (Vec<String>, Vec<String>) {
-        let table = db.table(table).unwrap();
+    fn index_and_rows(
+        db: &Database,
+        store: &Engine,
+        table: &str,
+        i: usize,
+    ) -> (Vec<String>, Vec<String>) {
+        let table = db
+            .table(table)
+            .unwrap();
         let prefix = encode_key(&[Datum::Integer(index_id(table.id)), Datum::Integer(i as i64)]);
         let mut entries: Vec<String> = store
             .list_keys()
@@ -6942,7 +7012,8 @@ mod tests {
             })
             .collect();
         entries.sort();
-        let Outcome::Rows(found) = run(db, &format!("SELECT * FROM {}", table.name)).unwrap() else {
+        let Outcome::Rows(found) = run(db, &format!("SELECT * FROM {}", table.name)).unwrap()
+        else {
             unreachable!()
         };
         let mut rows: Vec<String> = found
@@ -6975,7 +7046,9 @@ mod tests {
                 let Statement::InsertSelect(i) = parse(insert).unwrap() else {
                     unreachable!()
                 };
-                let (table, plan) = db.plan_insert(&i).unwrap();
+                let (table, plan) = db
+                    .plan_insert(&i)
+                    .unwrap();
                 let once = std::cell::Cell::new(true);
                 db.insert_rows_with(&table, &plan, &|| {
                     if once.replace(false) {
@@ -6985,7 +7058,10 @@ mod tests {
                 .unwrap();
                 let found = rows(&db, "SELECT key, year FROM classics");
                 for row in &found {
-                    let key = row.split('|').next().unwrap();
+                    let key = row
+                        .split('|')
+                        .next()
+                        .unwrap();
                     run(&db, &format!("DELETE FROM classics WHERE key = '{key}'")).unwrap();
                 }
                 found
@@ -6998,7 +7074,10 @@ mod tests {
             );
             // A row read that didn't match comes to.
             assert_eq!(
-                copy(all, "UPDATE computers SET year = 1982 WHERE key = 'apple-ii'"),
+                copy(
+                    all,
+                    "UPDATE computers SET year = 1982 WHERE key = 'apple-ii'"
+                ),
                 ["apple-ii|1982", "zx-spectrum|1982"]
             );
             // A row read goes.
@@ -7039,28 +7118,54 @@ mod tests {
             let store = open(&dir, order);
             let db = Database::open(&store).unwrap();
             run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
-            run(&db, "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)").unwrap();
+            run(
+                &db,
+                "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)",
+            )
+            .unwrap();
             for m in 0..5 {
-                run(&db, &format!("INSERT INTO makers VALUES ('m{m}', {})", 1950 + m)).unwrap();
+                run(
+                    &db,
+                    &format!("INSERT INTO makers VALUES ('m{m}', {})", 1950 + m),
+                )
+                .unwrap();
             }
             let mut model: std::collections::BTreeMap<String, (String, i64)> = Default::default();
             for n in 0..300i64 {
-                let (k, m, y) = (format!("k{n:03}"), format!("m{}", n % 5), 1970 + (n * 7) % 30);
-                run(&db, &format!("INSERT INTO computers VALUES ('{k}', '{m}', {y})")).unwrap();
+                let (k, m, y) = (
+                    format!("k{n:03}"),
+                    format!("m{}", n % 5),
+                    1970 + (n * 7) % 30,
+                );
+                run(
+                    &db,
+                    &format!("INSERT INTO computers VALUES ('{k}', '{m}', {y})"),
+                )
+                .unwrap();
                 model.insert(k, (m, y));
             }
             // A write planned before the index, and written after it, finds
             // the catalog changed; run again, it keeps the index.
-            let stale = db.table("computers").unwrap();
+            let stale = db
+                .table("computers")
+                .unwrap();
             assert!(matches!(
                 run(&db, "CREATE INDEX ON computers (year)").unwrap(),
                 Outcome::Indexed { rows: 300, .. }
             ));
-            let Statement::Insert(late) = parse("INSERT INTO computers VALUES ('late', 'm1', 1999)").unwrap() else {
+            let Statement::Insert(late) =
+                parse("INSERT INTO computers VALUES ('late', 'm1', 1999)").unwrap()
+            else {
                 unreachable!()
             };
             assert!(matches!(
-                table::insert_in(&late.values, &stale.schema, db.extent(&stale), &db.guard(&stale).unwrap()),
+                table::insert_in(
+                    &late.values,
+                    &stale.schema,
+                    db.extent(&stale),
+                    &db.guard(&stale)
+                        .unwrap()
+                ),
                 Err(Error::CatalogChanged(_))
             ));
             run(&db, "INSERT INTO computers VALUES ('late', 'm1', 1999)").unwrap();
@@ -7068,20 +7173,37 @@ mod tests {
             assert!(rows(&db, "SELECT * FROM tables").contains(
                 &"computers|2|maker text references makers, year integer indexed".into()
             ));
-            assert!(matches!(run(&db, "CREATE INDEX ON computers (year)"), Err(Error::IndexExists(_))));
-            assert!(matches!(run(&db, "CREATE INDEX ON computers (key)"), Err(Error::KeyIndexed(_))));
-            assert!(matches!(run(&db, "CREATE INDEX ON computers (colour)"), Err(Error::NoSuchField(_))));
+            assert!(matches!(
+                run(&db, "CREATE INDEX ON computers (year)"),
+                Err(Error::IndexExists(_))
+            ));
+            assert!(matches!(
+                run(&db, "CREATE INDEX ON computers (key)"),
+                Err(Error::KeyIndexed(_))
+            ));
+            assert!(matches!(
+                run(&db, "CREATE INDEX ON computers (colour)"),
+                Err(Error::NoSuchField(_))
+            ));
             // A foreign key has its entries already: complete at once.
             run(&db, "CREATE INDEX ON computers (maker)").unwrap();
-            assert!(rows(&db, "SELECT attributes FROM tables WHERE key = 'computers'")
-                == ["maker text indexed references makers, year integer indexed"]);
+            assert!(
+                rows(&db, "SELECT attributes FROM tables WHERE key = 'computers'")
+                    == ["maker text indexed references makers, year integer indexed"]
+            );
             // Writes keep both indices.
             run(&db, "UPDATE computers SET year = 2001 WHERE key = 'k001'").unwrap();
             run(&db, "UPDATE computers SET maker = 'm4' WHERE key = 'k002'").unwrap();
             run(&db, "DELETE FROM computers WHERE key = 'k003'").unwrap();
             run(&db, "INSERT INTO computers VALUES ('k999', 'm0', 2001)").unwrap();
-            model.get_mut("k001").unwrap().1 = 2001;
-            model.get_mut("k002").unwrap().0 = "m4".into();
+            model
+                .get_mut("k001")
+                .unwrap()
+                .1 = 2001;
+            model
+                .get_mut("k002")
+                .unwrap()
+                .0 = "m4".into();
             model.remove("k003");
             model.insert("k999".into(), ("m0".into(), 2001));
             for i in [1, 2] {
@@ -7096,7 +7218,11 @@ mod tests {
                 ("year <= 1972", |y| y <= 1972, true),
                 ("year > 1997", |y| y > 1997, true),
                 ("year >= 1997", |y| y >= 1997, true),
-                ("year BETWEEN 1980 AND 1981", |y| (1980..=1981).contains(&y), true),
+                (
+                    "year BETWEEN 1980 AND 1981",
+                    |y| (1980..=1981).contains(&y),
+                    true,
+                ),
                 ("year <> 1982", |y| y != 1982, false),
             ];
             for (test, pass, indexable) in cases {
@@ -7107,23 +7233,54 @@ mod tests {
                     .map(|(k, _)| k.clone())
                     .collect();
                 assert_eq!(rows(&db, &text), expected, "{order:?}: {text}");
-                let Statement::Query(q) = parse(&text).unwrap() else { unreachable!() };
-                let plan = db.plan(&q).unwrap().to_string();
+                let Statement::Query(q) = parse(&text).unwrap() else {
+                    unreachable!()
+                };
+                let plan = db
+                    .plan(&q)
+                    .unwrap()
+                    .to_string();
                 let used = plan.contains("IndexScan year");
-                assert_eq!(used, indexable && order == KeyOrder::Sorted, "{order:?}: {plan}");
+                assert_eq!(
+                    used,
+                    indexable && order == KeyOrder::Sorted,
+                    "{order:?}: {plan}"
+                );
                 if used {
-                    let Outcome::Rows(found) = run(&db, &text).unwrap() else { unreachable!() };
-                    assert_eq!(found.visited, 2 * expected.len(), "{text}: an entry and a row each");
+                    let Outcome::Rows(found) = run(&db, &text).unwrap() else {
+                        unreachable!()
+                    };
+                    assert_eq!(
+                        found.visited,
+                        2 * expected.len(),
+                        "{text}: an entry and a row each"
+                    );
                 }
             }
             // Below a join too, and an index too wide to pay is left alone.
             let join = "SELECT c.key, m.since FROM computers c, makers m WHERE c.maker = m.key AND c.year = 1982";
-            let Statement::Query(q) = parse(join).unwrap() else { unreachable!() };
-            let plan = db.plan(&q).unwrap().to_string();
-            assert_eq!(plan.contains("IndexScan year = 1982"), order == KeyOrder::Sorted, "{plan}");
+            let Statement::Query(q) = parse(join).unwrap() else {
+                unreachable!()
+            };
+            let plan = db
+                .plan(&q)
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                plan.contains("IndexScan year = 1982"),
+                order == KeyOrder::Sorted,
+                "{plan}"
+            );
             let wide = "SELECT key FROM computers WHERE year > 1970";
-            let Statement::Query(q) = parse(wide).unwrap() else { unreachable!() };
-            assert!(!db.plan(&q).unwrap().to_string().contains("IndexScan"));
+            let Statement::Query(q) = parse(wide).unwrap() else {
+                unreachable!()
+            };
+            assert!(
+                !db.plan(&q)
+                    .unwrap()
+                    .to_string()
+                    .contains("IndexScan")
+            );
             // Declared with the table, an index starts complete.
             run(&db, "CREATE TABLE games (year INTEGER INDEXED)").unwrap();
             run(&db, "INSERT INTO games VALUES ('elite', 1984)").unwrap();
@@ -7134,10 +7291,18 @@ mod tests {
             let (entries, rows_said) = index_and_rows(&db, &store, "games", 1);
             assert_eq!(entries, rows_said);
             // DROP TABLE takes the entries.
-            let games = db.table("games").unwrap();
+            let games = db
+                .table("games")
+                .unwrap();
             run(&db, "DROP TABLE games").unwrap();
             let prefix = encode_key(&[Datum::Integer(index_id(games.id))]);
-            assert!(!store.list_keys().unwrap().iter().any(|k| k.starts_with(&prefix)));
+            assert!(
+                !store
+                    .list_keys()
+                    .unwrap()
+                    .iter()
+                    .any(|k| k.starts_with(&prefix))
+            );
         }
     }
 
@@ -7149,8 +7314,15 @@ mod tests {
             let db = Database::open(&store).unwrap();
             run(&db, "CREATE TABLE computers (maker TEXT, year INTEGER)").unwrap();
             for n in 0..400 {
-                run(&db, &format!("INSERT INTO computers VALUES ('k{n:03}', 'm{}', {})", n % 7, 1970 + n % 30))
-                    .unwrap();
+                run(
+                    &db,
+                    &format!(
+                        "INSERT INTO computers VALUES ('k{n:03}', 'm{}', {})",
+                        n % 7,
+                        1970 + n % 30
+                    ),
+                )
+                .unwrap();
             }
             std::thread::scope(|s| {
                 for w in 0..3u64 {
@@ -7159,8 +7331,14 @@ mod tests {
                         for n in 0..150u64 {
                             let k = (n * 37 + w * 101 + round * 7) % 600;
                             let text = match (n + w) % 3 {
-                                0 => format!("INSERT INTO computers VALUES ('k{k:03}', 'm{w}', {})", 1990 + n % 9),
-                                1 => format!("UPDATE computers SET year = {} WHERE key = 'k{k:03}'", 2000 + n % 9),
+                                0 => format!(
+                                    "INSERT INTO computers VALUES ('k{k:03}', 'm{w}', {})",
+                                    1990 + n % 9
+                                ),
+                                1 => format!(
+                                    "UPDATE computers SET year = {} WHERE key = 'k{k:03}'",
+                                    2000 + n % 9
+                                ),
                                 _ => format!("DELETE FROM computers WHERE key = 'k{k:03}'"),
                             };
                             match run(db, &text) {
@@ -7212,7 +7390,9 @@ mod tests {
                     })
                     .count()
             };
-            let computers = db.table("computers").unwrap();
+            let computers = db
+                .table("computers")
+                .unwrap();
             assert_eq!(prefixes(computers.id), 4);
             assert!(matches!(
                 run(&db, "DROP TABLE makers"),
@@ -7270,7 +7450,13 @@ mod tests {
                     run(&db, &format!("CREATE TABLE r{n} (a TEXT REFERENCES t{n})"))
                 });
                 let drop = s.spawn(|| run(&db, &format!("DROP TABLE t{n}")));
-                (create.join().unwrap(), drop.join().unwrap())
+                (
+                    create
+                        .join()
+                        .unwrap(),
+                    drop.join()
+                        .unwrap(),
+                )
             });
             match (create, drop) {
                 (Ok(_), Err(Error::TableReferenced { .. })) => created += 1,

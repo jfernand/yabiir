@@ -29,3 +29,5 @@ q "SELECT *"
 echo "\$ delete-crash DIR"; $B/delete-crash "$1/crash"; echo
 echo "\$ delete-race DIR"; $B/delete-race "$1/race"; echo
 echo "\$ space DIR"; $B/space "$1/space"
+echo
+echo "\$ merge-cost DIR"; $B/merge-cost "$1/merge"

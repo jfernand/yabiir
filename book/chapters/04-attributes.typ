@@ -319,7 +319,24 @@ was doing other work too, so only the ratio's order of magnitude means anything.
   [`SELECT * WHERE year = 1982`], [33,333], [1,000,000], [1.33 s],
 )
 
-The attribute query reads and decodes every record in the store to return one in thirty. The
+The attribute query reads and decodes every record in the store to return one in thirty. Which of
+the two costs more? We time a fold that only reads each value, one that also decodes it, the query,
+and the decoding alone, over values already in memory:#footnote[The program is
+#repo("book/code/ch04/src/bin/decode-cost.rs"), run on an otherwise idle machine, so these times are
+lower than the table's.]
+
+#output(title: "$ decode-cost DIR")[```
+1000000 rows; each time is the median of 5 runs
+                                       total  per row
+read every value                       608ms    608ns
+read and decode every value            651ms    651ns
+SELECT * WHERE year = 1982             787ms    787ns
+decode, values already in memory        43ms     43ns
+```]
+
+Decoding a row costs about 43 ns, a fourteenth of reading it. The rest of the query's time, about
+140 ns a row, is building each row and testing it. Reading is the cost, so a faster encoding wouldn't
+help much, and reading fewer records would. The
 fix is an index on `year`, which is one more thing every `INSERT` has to keep up to date, and
 that's @ch-secondary.
 
@@ -336,16 +353,16 @@ makes `INSERT` mean what it says. The engine underneath still stores a key and a
   [A value outside its domain is refused before anything is written, and every field must have a
    value.],
   [A condition on the key is a lookup; a condition on an attribute reads every record.],
+  [Measured: reading a record costs about fourteen times as much as decoding it.],
 )
 
 #todo(
   [What happens to stored rows when a schema changes.],
-  [The cost of decoding, measured apart from the cost of reading.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 2
-// body: ee6afc883ebb
+// revision: 3
+// body: 49d1451a6edc
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; text complete, not reviewed by the author
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

@@ -154,6 +154,43 @@ error: 'pet' in models is still referenced by models.follows
 $ sql DIR "DELETE FROM models WHERE key = 'vic-20'"
 error: 'vic-20' in models is still referenced by models.follows
 
+$ sql DIR "CREATE TABLE ports (computer TEXT REFERENCES computers ON DELETE CASCADE, name TEXT)"
+created table ports (id 5)
+
+$ sql DIR "INSERT INTO ports VALUES ('c64-user', 'c64', 'user port')"
+inserted 1 row
+
+$ sql DIR "INSERT INTO ports VALUES ('c64-cartridge', 'c64', 'cartridge port')"
+inserted 1 row
+
+$ sql DIR "SELECT * FROM tables" --sorted
+plan:
+  From tables (table 0)
+    FullScan (scan: the table's keys)
+ key       | id | attributes
+-----------+----+-----------------------------------------------------------------
+ computers | 2  | maker text references makers, year integer
+ makers    | 1  | since integer
+ models    | 4  | follows text references models
+ ports     | 5  | computer text references computers on delete cascade, name text
+ tables    | 0  | id integer, attributes text
+ wanted    | 3  | maker text, year integer
+(6 rows)
+rows visited: 6
+
+$ sql DIR "DELETE FROM computers WHERE key = 'c64'"
+deleted 1 row, and 2 more by cascade
+
+$ sql DIR "SELECT key FROM ports"
+plan:
+  From ports (table 5)
+    Project key
+      FullScan (fold: every row of every table)
+ key
+-----
+(0 rows)
+rows visited: 20
+
 $ reference-race DIR
 hold     rounds  insert   delete   both  dangling
 exists     1000       30      910     60        60

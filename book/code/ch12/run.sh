@@ -1,7 +1,7 @@
 #!/bin/sh
 # Creates a table with a foreign key through `sql`, and runs this chapter's statements: rows that
 # name a maker that isn't there, deletes and updates of a maker that's still named, the join of
-# Chapter 11 with nothing left out, a table that references itself, the race between an insert and a delete, and what a delete
+# Chapter 11 with nothing left out, a table that references itself, ON DELETE CASCADE, the race between an insert and a delete, and what a delete
 # of a maker costs with the index of computers.maker and without it.
 # Usage (from the repository root): book/code/ch12/run.sh <empty-scratch-dir>
 set -e
@@ -50,6 +50,12 @@ q "INSERT INTO models VALUES ('vic-20', 'pet')"
 q "UPDATE models SET follows = 'vic-20' WHERE key = 'pet'"
 q "DELETE FROM models WHERE key = 'pet'"
 q "DELETE FROM models WHERE key = 'vic-20'"
+q "CREATE TABLE ports (computer TEXT REFERENCES computers ON DELETE CASCADE, name TEXT)"
+q "INSERT INTO ports VALUES ('c64-user', 'c64', 'user port')"
+q "INSERT INTO ports VALUES ('c64-cartridge', 'c64', 'cartridge port')"
+q "SELECT * FROM tables" --sorted
+q "DELETE FROM computers WHERE key = 'c64'"
+q "SELECT key FROM ports"
 echo "\$ reference-race DIR"; $B/reference-race "$1/race"
 echo
 echo "\$ delete-cost DIR"; $B/delete-cost "$1/delete-cost"

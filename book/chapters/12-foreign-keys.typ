@@ -74,7 +74,8 @@ error: 'commodore' in makers is still referenced by computers.maker
 Changing a key is a delete and an insert (@ch-update), so it's refused for the same reason. Changing
 anything else about `commodore`, like `UPDATE makers SET since = 1955`, goes through. SQL can do
 something else with a referenced row that goes away: `ON DELETE CASCADE` deletes the rows that name it,
-and `ON UPDATE CASCADE` changes them to the new key. yabiir-sql only refuses.
+and `ON UPDATE CASCADE` changes them to the new key. yabiir-sql refuses, unless the foreign key is
+declared `ON DELETE CASCADE`, as at the end of this chapter. It has no `ON UPDATE CASCADE`.
 
 An `INSERT … SELECT` checks every row of its answer, and @ch-insert-select's rule still holds: all of
 the rows or none. `wanted` holds a `pet` by `commodore` and a `bbc-micro` by `acorn`:
@@ -227,13 +228,60 @@ error: 'vic-20' in models is still referenced by models.follows
 ```]
 
 SQL gets out of the cycle with `NULL`, by setting one of the keys to it first, or with
-`ON DELETE CASCADE`, which deletes both. yabiir-sql has neither, and deletes one row at a time, so a
-cycle stays. Updating one of the two to name itself breaks it.
+`ON DELETE CASCADE`, which deletes both. yabiir-sql has no `NULL`, and `models.follows` doesn't
+cascade, so the cycle stays. Updating one of the two to name itself breaks it.
 
 Leaving the touch out for a row the batch writes matters beyond a row that names itself. An `UPDATE` of
 several rows can change one row and make another name it. The touch comes after the rows in the batch,
 so it would put back that row's old value. The batch checks the version of every row it writes, which
 is all the touch would add.
+
+== Cascade
+
+A foreign key declared `ON DELETE CASCADE` doesn't keep the row it names. It goes, and takes the rows
+that name it. `ports` lists each computer's ports, and has no reason to outlive the computer:
+
+#output(title: "$ sql DIR \"CREATE TABLE ports (computer TEXT REFERENCES computers ON DELETE CASCADE, name TEXT)\"", size: 6.8pt)[```
+created table ports (id 5)
+```]
+
+The catalog's row says so, in the words of the statement:
+
+#output(title: "$ sql DIR \"SELECT * FROM tables\" --sorted", size: 6.2pt)[```
+plan:
+  From tables (table 0)
+    FullScan (scan: the table's keys)
+ key       | id | attributes
+-----------+----+-----------------------------------------------------------------
+ computers | 2  | maker text references makers, year integer
+ makers    | 1  | since integer
+ models    | 4  | follows text references models
+ ports     | 5  | computer text references computers on delete cascade, name text
+ tables    | 0  | id integer, attributes text
+ wanted    | 3  | maker text, year integer
+(6 rows)
+rows visited: 6
+```]
+
+With a user port and a cartridge port for `c64`, deleting `c64` deletes them too:
+
+#output(title: "$ sql DIR \"DELETE FROM computers WHERE key = 'c64'\"")[```
+deleted 1 row, and 2 more by cascade
+```]
+
+The rows the cascade finds go in the delete's batch, each with a check of the version it was read at,
+and with the entries of their own foreign keys' indexes. A row that goes looks for the rows that name
+it, by the index in a sorted store, so a row the cascade deletes takes the rows that name _it_, and so
+on down. Each row is looked at once, which ends a cycle: deleting either of two rows that name each
+other through a cascading key deletes both. A key on the way that doesn't cascade refuses the whole
+delete, and nothing goes.
+
+The touch still works. An insert of a port for a computer that's going rewrites the computer's row,
+so the delete's check of that row fails, and the delete starts over and finds the new port. A change
+of key isn't a delete, so `ON DELETE CASCADE` doesn't apply to it, and it's still refused.
+
+A cascade is easy to declare and hard to see. The statement names one row, and the answer says how
+many more went. The book's tables keep refusing, so that a delete deletes what it names.
 
 That's referential integrity: every foreign key names a key, checked in the same batch that would break
 it.
@@ -242,7 +290,8 @@ it.
   [A foreign key is an attribute whose values are keys of another table. `REFERENCES` puts the
    constraint in the catalog.],
   [An insert or update that names a key that isn't there is refused, and so is a delete, or a change of
-   key, of a row another row names.],
+   key, of a row another row names. With `ON DELETE CASCADE`, the delete takes those rows instead, in
+   the same batch.],
   [Without `NULL`, there's no exception: every row names a row that exists. In a table that references
    itself, the first row names itself, and two rows that name each other can't be deleted.],
   [Checking that the referenced row exists isn't enough with concurrent writers. The insert also
@@ -254,6 +303,5 @@ it.
 )
 
 #todo(
-  [`ON DELETE CASCADE`, or say why the book leaves it out.],
   [Measure the touch's conflicts: many writers inserting rows that name the same maker.],
 )

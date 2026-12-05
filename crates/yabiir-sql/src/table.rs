@@ -945,7 +945,12 @@ impl<'a> Extent<'a> {
     }
 
     /// A stored record as a row of `schema`.
-    fn row(&self, schema: &Schema, key: &[u8], value: &[u8]) -> Result<Vec<Datum>, Error> {
+    pub(crate) fn row(
+        &self,
+        schema: &Schema,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Vec<Datum>, Error> {
         let Some(id) = self.table else {
             return schema.row(key, value);
         };
@@ -1268,8 +1273,14 @@ pub struct Held {
     hold: Hold,
     /// The stored key, and the attribute, table and key that name it.
     rows: std::collections::BTreeMap<Vec<u8>, (String, String, String)>,
-    /// Other writes that go in the same batch: index entries.
+    /// Other writes that go in the same batch: index entries, and the rows
+    /// a cascade deletes.
     writes: Vec<Op>,
+    /// The stored keys of the rows the batch deletes, so far: a cascade
+    /// that comes back to one stops there.
+    gone: std::collections::BTreeSet<Vec<u8>>,
+    /// The stored keys of the rows a cascade deletes.
+    cascaded: std::collections::BTreeSet<Vec<u8>>,
 }
 
 impl Default for Held {
@@ -1284,7 +1295,46 @@ impl Held {
             hold,
             rows: Default::default(),
             writes: Vec::new(),
+            gone: Default::default(),
+            cascaded: Default::default(),
         }
+    }
+
+    /// Record that the batch deletes the row stored at `stored`. False if
+    /// it already did.
+    pub fn going(&mut self, stored: &[u8]) -> bool {
+        self.gone
+            .insert(stored.to_vec())
+    }
+
+    /// Whether the batch deletes the row stored at `stored` already.
+    pub fn is_going(&self, stored: &[u8]) -> bool {
+        self.gone
+            .contains(stored)
+    }
+
+    /// Delete the row stored at `stored`, whose version is `version`,
+    /// because a row it names goes.
+    pub fn cascade(&mut self, stored: Vec<u8>, version: u64) {
+        self.writes
+            .push(Op::Check {
+                key: stored.clone(),
+                cond: Cond::Version(version),
+            });
+        self.writes
+            .push(Op::Delete {
+                key: stored.clone(),
+            });
+        self.cascaded
+            .insert(stored);
+    }
+
+    /// How many rows a cascade deletes that `batch` doesn't delete itself.
+    pub fn cascaded(&self, batch: &[Op]) -> usize {
+        self.cascaded
+            .iter()
+            .filter(|stored| !deletes(batch, stored))
+            .count()
     }
 
     /// Write `op` in the same batch as the row.
@@ -1337,13 +1387,35 @@ impl Held {
                 }),
             }
         }
-        ops.extend(
-            self.writes
-                .iter()
-                .cloned(),
-        );
+        // A row the batch deletes already isn't checked or deleted again: a
+        // check of it after its delete would fail.
+        for op in &self.writes {
+            let again = match op {
+                Op::Check {
+                    key,
+                    cond: Cond::Version(_),
+                } => deletes(batch, key),
+                Op::Delete { key } => {
+                    deletes(batch, key)
+                        && self
+                            .cascaded
+                            .contains(key)
+                }
+                _ => false,
+            };
+            if !again {
+                ops.push(op.clone());
+            }
+        }
         Ok(ops)
     }
+}
+
+/// Whether `batch` deletes the row stored at `stored`.
+fn deletes(batch: &[Op], stored: &[u8]) -> bool {
+    batch
+        .iter()
+        .any(|op| matches!(op, Op::Delete { key } if key == stored))
 }
 
 /// [`insert_row`], of `values`, into the rows in `extent`, with the checks
@@ -1419,6 +1491,8 @@ pub fn plan_where(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deleted {
     pub rows: usize,
+    /// The rows of other tables a cascade deleted with them.
+    pub cascaded: usize,
     /// How many records the plan's leaf read, over every attempt.
     pub visited: usize,
 }
@@ -1486,15 +1560,26 @@ pub fn delete_in(
         }
         let rows = batch.len() / 2;
         if rows == 0 {
-            return Ok(Deleted { rows, visited });
+            return Ok(Deleted {
+                rows,
+                cascaded: 0,
+                visited,
+            });
         }
+        let cascaded = held.cascaded(&batch);
         let held = held.ops(store, &batch)?;
         batch.extend(held);
         match store
             .write_batch(batch)
             .wait()
         {
-            Ok(_) => return Ok(Deleted { rows, visited }),
+            Ok(_) => {
+                return Ok(Deleted {
+                    rows,
+                    cascaded,
+                    visited,
+                });
+            }
             Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
             Err(e) => return Err(e.into()),
         }
@@ -2003,6 +2088,7 @@ mod tests {
             done,
             Deleted {
                 rows: 1,
+                cascaded: 0,
                 visited: 1
             }
         );
@@ -2011,6 +2097,7 @@ mod tests {
             done,
             Deleted {
                 rows: 0,
+                cascaded: 0,
                 visited: 0
             }
         );
@@ -2030,6 +2117,7 @@ mod tests {
             done,
             Deleted {
                 rows: 2,
+                cascaded: 0,
                 visited: 5
             }
         );

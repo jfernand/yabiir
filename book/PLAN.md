@@ -217,6 +217,10 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   without NULL); a row named only by itself can be deleted; two rows that name each other can't. A
   touch is left out for any row the batch writes (it put back the old value of a row the same
   `UPDATE` changed), so an `INSERT … SELECT` of rows that name each other goes in.
+  Later (2026-12-05): `REFERENCES t ON DELETE CASCADE`, in the catalog's text. A delete takes the
+  rows that name it through a cascading key, recursively, in its batch, each under a version check;
+  a non-cascading key on the way refuses the delete. `Deleted.cascaded` counts them. No
+  `ON UPDATE CASCADE`.
   Later (2026-12-04): in a sorted store the planner chooses lookup or merge, for joins and
   semi-joins, by records read, from exact row counts (`Engine::count`, a walk of the keydir that
   reads no record). A `get` counts as 2 records, a sort as 1 per row. No plan in the book changes;

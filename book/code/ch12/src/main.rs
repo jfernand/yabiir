@@ -63,6 +63,12 @@ fn main() {
     match db.run(&statement) {
         Ok(Outcome::Created(t)) => println!("created table {} (id {})", t.name, t.id),
         Ok(Outcome::Inserted(n)) => println!("inserted {n} {}", rows_word(n)),
+        Ok(Outcome::Deleted(d)) if d.cascaded > 0 => println!(
+            "deleted {} {}, and {} more by cascade",
+            d.rows,
+            rows_word(d.rows),
+            d.cascaded
+        ),
         Ok(Outcome::Deleted(d)) => println!("deleted {} {}", d.rows, rows_word(d.rows)),
         Ok(Outcome::Updated(u)) => println!("updated {} {}", u.rows, rows_word(u.rows)),
         Ok(Outcome::Rows(rows)) => print_rows(&rows),

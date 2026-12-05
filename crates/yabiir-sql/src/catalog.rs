@@ -5,7 +5,7 @@
 //! statement := create | query | insert | insert-select | delete | update
 //! create    := CREATE TABLE name '(' attribute { ',' attribute } ')'
 //! insert-select := INSERT INTO name [( name {, name} )] query
-//! attribute := name TEXT [REFERENCES name] | name INTEGER
+//! attribute := name TEXT [REFERENCES name [ON DELETE CASCADE]] | name INTEGER
 //! query     := select [ (UNION | INTERSECT | EXCEPT | DIVIDE BY) select ]
 //! select    := SELECT [DISTINCT] fields FROM source { ',' source } [WHERE condition]
 //! source    := name [ [AS] name ]
@@ -35,7 +35,9 @@
 //!
 //! An attribute that `REFERENCES` a table is a foreign key: every row's
 //! value has to be a key of that table. A write that would break that is
-//! refused, in the batch that would have broken it.
+//! refused, in the batch that would have broken it. A foreign key declared
+//! `ON DELETE CASCADE` doesn't keep the row it names: a delete of that row
+//! deletes the rows that name it, in the same batch.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -72,6 +74,8 @@ pub struct Create {
     pub attributes: Vec<(String, Domain)>,
     /// Each foreign key, and the table it references.
     pub references: Vec<(String, String)>,
+    /// The foreign keys declared `ON DELETE CASCADE`.
+    pub cascade: Vec<String>,
 }
 
 /// `INSERT INTO table [(attributes)] query`: relational assignment, all of
@@ -286,7 +290,7 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
         return Err(p.error("'('"));
     }
     p.advance();
-    let (attributes, references) = attributes(p)?;
+    let (attributes, references, cascade) = attributes(p)?;
     if *p.peek() != Token::RightParen {
         return Err(p.error("',' or ')'"));
     }
@@ -295,15 +299,18 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
         table,
         attributes,
         references,
+        cascade,
     })
 }
 
-/// The attributes, and the foreign keys among them.
-type Attributes = (Vec<(String, Domain)>, Vec<(String, String)>);
+/// The attributes, the foreign keys among them, and those of the foreign
+/// keys declared `ON DELETE CASCADE`.
+type Attributes = (Vec<(String, Domain)>, Vec<(String, String)>, Vec<String>);
 
 fn attributes(p: &mut Parser) -> Result<Attributes, ParseError> {
     let mut out = Vec::new();
     let mut references = Vec::new();
+    let mut cascade = Vec::new();
     loop {
         let (name, domain) = attribute(p)?;
         if p.is_word("REFERENCES") {
@@ -312,10 +319,16 @@ fn attributes(p: &mut Parser) -> Result<Attributes, ParseError> {
                 name.clone(),
                 table::name(p, "a table")?.to_ascii_lowercase(),
             ));
+            if p.is_word("ON") {
+                p.advance();
+                p.expect_word("DELETE")?;
+                p.expect_word("CASCADE")?;
+                cascade.push(name.clone());
+            }
         }
         out.push((name, domain));
         if *p.peek() != Token::Comma {
-            return Ok((out, references));
+            return Ok((out, references, cascade));
         }
         p.advance();
     }
@@ -626,6 +639,9 @@ pub struct Table {
     /// Each foreign key, by its index in the schema, and the table it
     /// references.
     pub references: Vec<(usize, String)>,
+    /// The foreign keys, by index, whose rows go when the row they name
+    /// goes, instead of keeping it.
+    pub cascade: Vec<usize>,
 }
 
 /// A store that holds tables.
@@ -675,6 +691,7 @@ fn catalog_table() -> Table {
         id: CATALOG_ID,
         schema: Schema::new(&[("id", Domain::Integer), ("attributes", Domain::Text)]),
         references: Vec::new(),
+        cascade: Vec::new(),
     }
 }
 
@@ -696,6 +713,12 @@ fn describe_table(table: &Table) -> String {
             .find(|(j, _)| *j == i)
         {
             part.push_str(&format!(" references {target}"));
+            if table
+                .cascade
+                .contains(&i)
+            {
+                part.push_str(" on delete cascade");
+            }
         }
         parts.push(part);
     }
@@ -708,18 +731,23 @@ fn table_from_row(name: String, id: i64, text: &str) -> Result<Table, Error> {
         tokens: tokenize(text)?,
         next: 0,
     };
-    let (attributes, references) = attributes(&mut p)?;
+    let (attributes, references, cascade) = attributes(&mut p)?;
     end(&p)?;
     let schema = schema_of(&attributes)?;
     let references = references
         .into_iter()
         .map(|(attribute, target)| Ok((schema.index_of(&attribute)?, target)))
         .collect::<Result<_, Error>>()?;
+    let cascade = cascade
+        .iter()
+        .map(|attribute| schema.index_of(attribute))
+        .collect::<Result<_, Error>>()?;
     Ok(Table {
         name,
         id,
         schema,
         references,
+        cascade,
     })
 }
 
@@ -932,6 +960,11 @@ impl<'a> Database<'a> {
             }
             references.push((i, target.clone()));
         }
+        let cascade = create
+            .cascade
+            .iter()
+            .map(|attribute| schema.index_of(attribute))
+            .collect::<Result<Vec<usize>, Error>>()?;
         let counter = self.counter_key();
         for attempt in 0..WRITE_ATTEMPTS {
             let bad = || Error::BadRecord {
@@ -956,6 +989,7 @@ impl<'a> Database<'a> {
                 id,
                 schema: schema.clone(),
                 references: references.clone(),
+                cascade: cascade.clone(),
             };
             let batch = vec![
                 Op::Check {
@@ -2378,6 +2412,96 @@ fn reference_entry(table: i64, attribute: usize, value: &str, key: &str) -> Vec<
     ])
 }
 
+impl Constraints<'_, '_> {
+    /// The keys of the rows of `other` whose foreign key `i` names `key`,
+    /// leaving out a row of this table that names itself. With `any`, one
+    /// is enough.
+    fn naming(&self, other: &Table, i: usize, key: &str, any: bool) -> Result<Vec<String>, Error> {
+        let itself = other.id
+            == self
+                .table
+                .id;
+        let order = self
+            .db
+            .store
+            .key_order();
+        let mut keys: Vec<String> = if self
+            .db
+            .use_index
+            && order == KeyOrder::Sorted
+        {
+            // The entries of the index for this value: a range. Its own
+            // entry, if the row names itself, is one of them.
+            let prefix = encode_key(&[
+                Datum::Integer(index_id(other.id)),
+                Datum::Integer(i as i64),
+                Datum::Text(key.into()),
+            ]);
+            let (start, end) = prefix_range(&prefix);
+            let (start, end) = (
+                start
+                    .as_ref()
+                    .map(Vec::as_slice),
+                end.as_ref()
+                    .map(Vec::as_slice),
+            );
+            let entries = if any {
+                self.db
+                    .store
+                    .scan_page(start, end, yabiir::Direction::Forward, 2)?
+                    .into_iter()
+                    .map(|(entry, _)| entry)
+                    .collect()
+            } else {
+                self.db
+                    .store
+                    .scan(start, end)?
+                    .into_iter()
+                    .map(|(entry, _)| entry)
+                    .collect::<Vec<_>>()
+            };
+            let mut keys = Vec::new();
+            for entry in entries {
+                let parts = crate::key::decode_key(&entry).map_err(|why| Error::BadRecord {
+                    key: format!("{entry:?}"),
+                    why,
+                })?;
+                if let Some(Datum::Text(k)) = parts.last() {
+                    keys.push(k.clone());
+                }
+            }
+            keys
+        } else {
+            let condition = Condition {
+                field: other
+                    .schema
+                    .columns[i]
+                    .0
+                    .clone(),
+                test: Test::Equals(Datum::Text(key.into())),
+            };
+            let plan = table::plan_where(Some(&condition), &other.schema, order)?;
+            table::execute_in(
+                &plan,
+                &other.schema,
+                self.db
+                    .extent(other),
+            )?
+            .rows
+            .into_iter()
+            .filter_map(|row| match &row[0] {
+                Datum::Text(k) => Some(k.clone()),
+                Datum::Integer(_) => None,
+            })
+            .collect()
+        };
+        if itself {
+            keys.retain(|k| k != key);
+        }
+        Ok(keys)
+    }
+}
+
 impl Guard for Constraints<'_, '_> {
     fn held(&self) -> Held {
         Held::new(
@@ -2459,8 +2583,10 @@ impl Guard for Constraints<'_, '_> {
             }
         }
         // A row that goes, or changes its key, must not be named by any
-        // row. The catalog is read here, after the caller read the row's
-        // version, so a table created since is in it.
+        // row, unless the foreign key that names it cascades: then a row
+        // that goes takes the rows that name it, in the same batch. The
+        // catalog is read here, after the caller read the row's version, so
+        // a table created since is in it.
         let Some(old) = old else {
             return Ok(());
         };
@@ -2468,10 +2594,18 @@ impl Guard for Constraints<'_, '_> {
         if new.is_some_and(|new| text(new, 0) == key) {
             return Ok(());
         }
-        let order = self
-            .db
-            .store
-            .key_order();
+        let deleting = new.is_none();
+        // A row a cascade has reached already has had its own rows found.
+        if deleting
+            && !held.going(
+                &self
+                    .db
+                    .extent(self.table)
+                    .key(&key),
+            )
+        {
+            return Ok(());
+        }
         for (other, i) in self
             .db
             .referencing(
@@ -2480,68 +2614,52 @@ impl Guard for Constraints<'_, '_> {
                     .name,
             )?
         {
-            let attribute = other
-                .schema
-                .columns[i]
-                .0
-                .clone();
-            // A row that names itself doesn't keep itself from going.
-            let itself = other.id
-                == self
-                    .table
-                    .id;
-            let named = if self
-                .db
-                .use_index
-                && order == KeyOrder::Sorted
-            {
-                // The entries of the index for this value: a range. Its own
-                // entry, if the row names itself, is one of them.
-                let own = reference_entry(other.id, i, &key, &key);
-                let prefix = encode_key(&[
-                    Datum::Integer(index_id(other.id)),
-                    Datum::Integer(i as i64),
-                    Datum::Text(key.clone()),
-                ]);
-                let (start, end) = prefix_range(&prefix);
-                self.db
-                    .store
-                    .scan_page(
-                        start
-                            .as_ref()
-                            .map(Vec::as_slice),
-                        end.as_ref()
-                            .map(Vec::as_slice),
-                        yabiir::Direction::Forward,
-                        2,
-                    )?
-                    .iter()
-                    .any(|(entry, _)| !itself || *entry != own)
-            } else {
-                let condition = Condition {
-                    field: attribute.clone(),
-                    test: Test::Equals(Datum::Text(key.clone())),
-                };
-                let plan = table::plan_where(Some(&condition), &other.schema, order)?;
-                table::execute_in(
-                    &plan,
-                    &other.schema,
-                    self.db
-                        .extent(&other),
-                )?
-                .rows
-                .iter()
-                .any(|row| !itself || text(row, 0) != key)
-            };
-            if named {
+            let cascade = deleting
+                && other
+                    .cascade
+                    .contains(&i);
+            let naming = self.naming(&other, i, &key, !cascade)?;
+            if naming.is_empty() {
+                continue;
+            }
+            if !cascade {
                 return Err(Error::StillReferenced {
                     table: self
                         .table
                         .name
                         .clone(),
                     key,
-                    by: format!("{}.{attribute}", other.name),
+                    by: format!(
+                        "{}.{}",
+                        other.name,
+                        other
+                            .schema
+                            .columns[i]
+                            .0
+                    ),
                 });
+            }
+            let extent = self
+                .db
+                .extent(&other);
+            let guard = self
+                .db
+                .guard(&other)?;
+            for k in &naming {
+                let stored = extent.key(k);
+                if held.is_going(&stored) {
+                    continue;
+                }
+                let Some(current) = self
+                    .db
+                    .store
+                    .get_versioned(&stored)?
+                else {
+                    continue;
+                };
+                let row = extent.row(&other.schema, &stored, &current.value)?;
+                held.cascade(stored, current.version);
+                guard.row(Some(&row), None, held)?;
             }
         }
         Ok(())
@@ -4960,6 +5078,127 @@ mod tests {
                 .with_join(JoinMethod::Product);
             assert_eq!(rows(&db, text), rows(&as_written, text));
             assert!(!rows(&db, text).is_empty());
+        }
+    }
+
+    #[test]
+    fn on_delete_cascade_takes_the_rows_that_name_a_row() {
+        for order in ORDERS {
+            for indexed in [true, false] {
+                let dir = TempDir::new();
+                let store = open(&dir, order);
+                let db = if indexed {
+                    Database::open(&store).unwrap()
+                } else {
+                    Database::open(&store)
+                        .unwrap()
+                        .without_reference_index()
+                };
+                for text in [
+                    "CREATE TABLE makers (since INTEGER)",
+                    "CREATE TABLE computers (maker TEXT REFERENCES makers ON DELETE CASCADE, year INTEGER)",
+                    "CREATE TABLE ports (computer TEXT REFERENCES computers ON DELETE CASCADE)",
+                    "CREATE TABLE games (computer TEXT REFERENCES computers)",
+                    "INSERT INTO makers VALUES ('apple', 1976)",
+                    "INSERT INTO makers VALUES ('commodore', 1954)",
+                    "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+                    "INSERT INTO computers VALUES ('mac', 'apple', 1984)",
+                    "INSERT INTO computers VALUES ('c64', 'commodore', 1982)",
+                    "INSERT INTO ports VALUES ('apple-ii-port', 'apple-ii')",
+                    "INSERT INTO ports VALUES ('mac-port', 'mac')",
+                    "INSERT INTO games VALUES ('elite', 'c64')",
+                ] {
+                    run(&db, text).unwrap();
+                }
+                assert!(
+                    rows(&db, "SELECT * FROM tables").contains(
+                        &"computers|2|maker text references makers on delete cascade, year integer"
+                            .into()
+                    )
+                );
+                // A key change isn't a delete: still refused.
+                assert!(matches!(
+                    run(
+                        &db,
+                        "UPDATE makers SET key = 'apple-inc' WHERE key = 'apple'"
+                    ),
+                    Err(Error::StillReferenced { .. })
+                ));
+                let Outcome::Deleted(done) =
+                    run(&db, "DELETE FROM makers WHERE key = 'apple'").unwrap()
+                else {
+                    unreachable!()
+                };
+                assert_eq!((done.rows, done.cascaded), (1, 4));
+                assert_eq!(rows(&db, "SELECT key FROM computers"), ["c64"]);
+                assert!(rows(&db, "SELECT key FROM ports").is_empty());
+                // games.computer doesn't cascade, so commodore stays, and c64.
+                assert!(matches!(
+                    run(&db, "DELETE FROM makers WHERE key = 'commodore'"),
+                    Err(Error::StillReferenced { by, .. }) if by == "games.computer"
+                ));
+                assert_eq!(rows(&db, "SELECT key FROM computers"), ["c64"]);
+                run(&db, "DELETE FROM games WHERE key = 'elite'").unwrap();
+                run(&db, "DELETE FROM makers WHERE key = 'commodore'").unwrap();
+                assert!(rows(&db, "SELECT key FROM computers").is_empty());
+                // The index entries went with their rows: a new apple-ii can
+                // go, and go again.
+                run(&db, "INSERT INTO makers VALUES ('apple', 1976)").unwrap();
+                run(
+                    &db,
+                    "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+                )
+                .unwrap();
+                run(&db, "DELETE FROM computers WHERE key = 'apple-ii'").unwrap();
+                run(&db, "DELETE FROM makers WHERE key = 'apple'").unwrap();
+                // A table that references itself: a chain goes from its first
+                // row, and a cycle from either.
+                run(
+                    &db,
+                    "CREATE TABLE models (follows TEXT REFERENCES models ON DELETE CASCADE)",
+                )
+                .unwrap();
+                for (k, f) in [("a", "a"), ("b", "a"), ("c", "b"), ("x", "x"), ("y", "x")] {
+                    run(&db, &format!("INSERT INTO models VALUES ('{k}', '{f}')")).unwrap();
+                }
+                run(&db, "UPDATE models SET follows = 'y' WHERE key = 'x'").unwrap();
+                let Outcome::Deleted(done) =
+                    run(&db, "DELETE FROM models WHERE key = 'a'").unwrap()
+                else {
+                    unreachable!()
+                };
+                assert_eq!((done.rows, done.cascaded), (1, 2));
+                assert_eq!(rows(&db, "SELECT key FROM models"), ["x", "y"]);
+                let Outcome::Deleted(done) =
+                    run(&db, "DELETE FROM models WHERE key = 'y'").unwrap()
+                else {
+                    unreachable!()
+                };
+                assert_eq!((done.rows, done.cascaded), (1, 1));
+                // A statement that deletes rows a cascade reaches too.
+                for (k, f) in [("a", "a"), ("b", "a"), ("c", "b")] {
+                    run(&db, &format!("INSERT INTO models VALUES ('{k}', '{f}')")).unwrap();
+                }
+                let Outcome::Deleted(done) = run(&db, "DELETE FROM models").unwrap() else {
+                    unreachable!()
+                };
+                assert_eq!((done.rows, done.cascaded), (3, 0));
+                assert!(rows(&db, "SELECT key FROM models").is_empty());
+                // No index entry outlives its row. (The counter of table ids
+                // is under the catalog's index id.)
+                let entries = store
+                    .list_keys()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|k| {
+                        matches!(
+                            crate::key::decode_key(k).ok().and_then(|p| p.first().cloned()),
+                            Some(Datum::Integer(n)) if n < index_id(CATALOG_ID)
+                        )
+                    })
+                    .count();
+                assert_eq!(entries, 0);
+            }
         }
     }
 }

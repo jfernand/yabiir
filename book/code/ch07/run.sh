@@ -37,4 +37,6 @@ q "SELECT * FROM computers UNION SELECT * FROM consoles" --sorted
 q "SELECT key FROM computers INTERSECT SELECT key FROM consoles" --sorted
 q "SELECT key FROM computers UNION SELECT year FROM consoles"
 q "SELECT key, maker FROM computers UNION SELECT maker, key FROM consoles"
+q "SELECT maker FROM computers UNION ALL SELECT maker FROM consoles" --sorted
+q "SELECT maker FROM computers UNION SELECT maker FROM consoles INTERSECT SELECT maker FROM consoles WHERE year < 1984" --sorted
 echo "\$ create-race DIR"; $B/create-race "$1/race"

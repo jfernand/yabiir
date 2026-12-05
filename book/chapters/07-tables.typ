@@ -374,6 +374,78 @@ what they mean. A domain of makers and a domain of computer keys would tell them
 has neither. SQL also matches the sides by position, and most engines take the names of the answer's
 attributes from the left side, as yabiir does.
 
+=== More than one
+
+`UNION ALL` is the operator that isn't a set operator. It returns both sides' rows, one side after the
+other, repeats and all, and needs no sort and no merge:
+
+#output(title: "$ sql DIR \"SELECT maker FROM computers UNION ALL SELECT maker FROM consoles\" --sorted", size: 6.8pt)[```
+plan:
+  UnionAll (one side after the other)
+    From computers (table 1)
+      Project maker
+        FullScan (scan: the table's keys)
+    From consoles (table 2)
+      Project maker
+        FullScan (scan: the table's keys)
+ maker
+-----------
+ apple
+ atari
+ acorn
+ commodore
+ ibm
+ sinclair
+ atari
+ commodore
+ sega
+ nintendo
+(10 rows)
+rows visited: 10
+```]
+
+`atari` and `commodore` are there twice. It's the one operator here whose answer is a bag, which
+@app-bags is about. It's cheaper than `UNION` because it doesn't look for repeats, and that's the
+reason SQL programmers reach for it.
+
+A query can have more than one operator. `INTERSECT` binds tighter than `UNION` and `EXCEPT`, as
+$times$ does tighter than $+$, and operators of one level go left to right. So `A UNION B INTERSECT C`
+is $A union (B inter C)$: every maker of a computer, with the makers of consoles from before 1984:
+
+#output(title: "$ sql DIR \"SELECT maker FROM computers UNION SELECT maker FROM consoles INTERSECT SELECT maker FROM consoles WHERE year < 1984\" --sorted", size: 6.2pt)[```
+plan:
+  Union (merge)
+    Sort
+      From computers (table 1)
+        Project maker
+          FullScan (scan: the table's keys)
+    Intersect (merge)
+      Sort
+        From consoles (table 2)
+          Project maker
+            FullScan (scan: the table's keys)
+      Sort
+        From consoles (table 2)
+          Project maker
+            Filter year < 1984
+              FullScan (scan: the table's keys)
+ maker
+-----------
+ acorn
+ apple
+ atari
+ commodore
+ ibm
+ nintendo
+ sinclair
+(7 rows)
+rows visited: 14
+```]
+
+Left to right it would have been $(A union B) inter C$, two makers. A merge's answer is sorted and holds
+each row once, so the `Intersect` under the `Union` goes into it without a sort. The `DIVIDE BY`
+of @ch-division binds tighter than all of them.
+
 That's a database with more than one table: a prefix on every key, and one table that describes the
 others.
 
@@ -386,16 +458,16 @@ others.
   [`UNION`, `INTERSECT` and `EXCEPT` are one merge of two sorted sets, differing only in which rows
    they keep.],
   [A sorted store gives the merge its order for free when the answer starts with the key.],
+  [`UNION ALL` keeps repeats and needs no merge. `INTERSECT` binds tighter than `UNION` and `EXCEPT`.],
 )
 
 #todo(
-  [`UNION ALL`, and more than one set operator in a query, with SQL's precedence.],
   [`DROP TABLE` and `ALTER TABLE`.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 2
-// body: 36260e2ce9cb
+// revision: 3
+// body: abd514565d9a
 // activity: 2026-12-02 | r1 | stage | yabiir | note | tracking started at research-done
 // activity: 2026-12-02 | r1 | stage | yabiir | note | new chapter, not reviewed by the author
 // chapter-status:end

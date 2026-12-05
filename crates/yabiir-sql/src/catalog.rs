@@ -6,7 +6,9 @@
 //! create    := CREATE TABLE name '(' attribute { ',' attribute } ')'
 //! insert-select := INSERT INTO name [( name {, name} )] query
 //! attribute := name TEXT [REFERENCES name [ON DELETE CASCADE]] | name INTEGER
-//! query     := select [ (UNION | INTERSECT | EXCEPT | DIVIDE BY) select ]
+//! query     := intersection { (UNION [ALL] | EXCEPT) intersection }
+//! intersection := division { INTERSECT division }
+//! division  := select [ DIVIDE BY select ]
 //! select    := SELECT [DISTINCT] fields FROM source { ',' source } [WHERE condition]
 //! source    := name [ [AS] name ]
 //! condition := conjunction { OR conjunction }
@@ -202,10 +204,17 @@ pub enum Term {
     Product(Product),
 }
 
+/// One `SELECT`, or set operators between them. `INTERSECT` binds tighter
+/// than `UNION` and `EXCEPT`, and `DIVIDE BY` tighter still; operators of
+/// one level go left to right.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Query {
-    pub left: Term,
-    pub right: Option<(SetOp, Term)>,
+pub enum Query {
+    Term(Term),
+    Set {
+        op: SetOp,
+        left: Box<Query>,
+        right: Box<Query>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +222,8 @@ pub enum SetOp {
     /// Not a set operator, but written as one: `left DIVIDE BY right`.
     Divide,
     Union,
+    /// `UNION ALL`: both sides' rows, one after the other, repeats kept.
+    UnionAll,
     Intersect,
     Except,
 }
@@ -347,26 +358,58 @@ fn attribute(p: &mut Parser) -> Result<(String, Domain), ParseError> {
     Ok((name, domain))
 }
 
+/// `intersection {(UNION [ALL] | EXCEPT) intersection}`.
 fn query(p: &mut Parser) -> Result<Query, ParseError> {
-    let left = term(p)?;
-    let op = if p.is_word("UNION") {
-        SetOp::Union
-    } else if p.is_word("INTERSECT") {
-        SetOp::Intersect
-    } else if p.is_word("EXCEPT") {
-        SetOp::Except
-    } else if p.is_word("DIVIDE") {
+    let mut left = intersection(p)?;
+    loop {
+        let op = if p.is_word("UNION") {
+            p.advance();
+            if p.is_word("ALL") {
+                p.advance();
+                SetOp::UnionAll
+            } else {
+                SetOp::Union
+            }
+        } else if p.is_word("EXCEPT") {
+            p.advance();
+            SetOp::Except
+        } else {
+            return Ok(left);
+        };
+        let right = intersection(p)?;
+        left = set(op, left, right);
+    }
+}
+
+fn set(op: SetOp, left: Query, right: Query) -> Query {
+    Query::Set {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+/// `division {INTERSECT division}`.
+fn intersection(p: &mut Parser) -> Result<Query, ParseError> {
+    let mut left = division(p)?;
+    while p.is_word("INTERSECT") {
         p.advance();
-        if !p.is_word("BY") {
-            return Err(p.error("BY"));
-        }
-        SetOp::Divide
-    } else {
-        return Ok(Query { left, right: None });
-    };
+        let right = division(p)?;
+        left = set(SetOp::Intersect, left, right);
+    }
+    Ok(left)
+}
+
+/// `term [DIVIDE BY term]`.
+fn division(p: &mut Parser) -> Result<Query, ParseError> {
+    let left = Query::Term(term(p)?);
+    if !p.is_word("DIVIDE") {
+        return Ok(left);
+    }
     p.advance();
-    let right = Some((op, term(p)?));
-    Ok(Query { left, right })
+    p.expect_word("BY")?;
+    let right = Query::Term(term(p)?);
+    Ok(set(SetOp::Divide, left, right))
 }
 
 /// `SELECT [DISTINCT] fields FROM source {, source} [WHERE predicate {AND predicate}]`.
@@ -1513,14 +1556,23 @@ impl<'a> Database<'a> {
         &self,
         query: &Query,
     ) -> Result<(QueryPlan, Vec<(String, Domain)>), Error> {
-        let (left, l) = self.node(&query.left)?;
-        let Some((op, right)) = &query.right else {
-            return Ok((QueryPlan::One(left), l));
+        let (op, left, right) = match query {
+            Query::Term(term) => {
+                let (node, attributes) = self.node(term)?;
+                return Ok((QueryPlan::One(node), attributes));
+            }
+            Query::Set { op, left, right } => (op, left, right),
         };
-        let (right, r) = self.node(right)?;
         if *op == SetOp::Divide {
+            let (Query::Term(left), Query::Term(right)) = (&**left, &**right) else {
+                unreachable!("DIVIDE BY is parsed between two terms");
+            };
+            let (left, l) = self.node(left)?;
+            let (right, r) = self.node(right)?;
             return self.divide(left, l, right, r);
         }
+        let (left, l) = self.plan_with_attributes(left)?;
+        let (right, r) = self.plan_with_attributes(right)?;
         if !l
             .iter()
             .map(|(_, d)| d)
@@ -1537,9 +1589,10 @@ impl<'a> Database<'a> {
             .store
             .key_order()
             == KeyOrder::Sorted;
-        let side = |node: Node| Side {
-            sort: !(sorted_store && node.in_key_order()),
-            node,
+        // A merge takes both sides in order; a concatenation, as they come.
+        let side = |plan: QueryPlan| Side {
+            sort: *op != SetOp::UnionAll && !(sorted_store && plan.in_key_order()),
+            plan: Box::new(plan),
         };
         Ok((
             QueryPlan::Set {
@@ -1655,7 +1708,7 @@ impl<'a> Database<'a> {
             == KeyOrder::Sorted;
         Side {
             sort: !(sorted_store && node.in_key_order()),
-            node,
+            plan: Box::new(QueryPlan::One(node)),
         }
     }
 
@@ -2110,7 +2163,7 @@ impl<'a> Database<'a> {
 
     /// A side's rows as a set: in order, each once.
     fn run_side(&self, side: &Side) -> Result<Rows, Error> {
-        let mut found = self.run_node(&side.node)?;
+        let mut found = self.execute(&side.plan)?;
         if side.sort {
             found
                 .rows
@@ -2144,6 +2197,19 @@ impl<'a> Database<'a> {
                                 .collect()
                         })
                         .collect(),
+                })
+            }
+            QueryPlan::Set {
+                op: SetOp::UnionAll,
+                left,
+                right,
+            } => {
+                let left = self.execute(&left.plan)?;
+                let right = self.execute(&right.plan)?;
+                Ok(Rows {
+                    columns: left.columns,
+                    visited: left.visited + right.visited,
+                    rows: [left.rows, right.rows].concat(),
                 })
             }
             QueryPlan::Set { op, left, right } => {
@@ -2999,7 +3065,7 @@ impl Node {
 /// One side of a set operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Side {
-    node: Node,
+    plan: Box<QueryPlan>,
     /// Its rows don't arrive in order.
     sort: bool,
 }
@@ -3044,7 +3110,7 @@ fn merge(op: SetOp, left: Vec<Vec<Datum>>, right: Vec<Vec<Datum>>) -> Vec<Vec<Da
         SetOp::Union => (true, true, true),
         SetOp::Intersect => (false, true, false),
         SetOp::Except => (true, false, false),
-        SetOp::Divide => unreachable!("division isn't a merge"),
+        SetOp::Divide | SetOp::UnionAll => unreachable!("not a merge"),
     };
     let mut out = Vec::new();
     let mut left = left
@@ -3077,37 +3143,64 @@ fn merge(op: SetOp, left: Vec<Vec<Datum>>, right: Vec<Vec<Datum>>) -> Vec<Vec<Da
 /// The plan as an indented tree, root first.
 impl fmt::Display for QueryPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.explain(f, 0)
+    }
+}
+
+impl QueryPlan {
+    fn explain(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        let indent = "  ".repeat(depth);
         match self {
-            QueryPlan::One(node) => node.explain(f, 0),
+            QueryPlan::One(node) => node.explain(f, depth),
+            QueryPlan::Set {
+                op: SetOp::UnionAll,
+                left,
+                right,
+            } => {
+                writeln!(f, "{indent}UnionAll (one side after the other)")?;
+                sides(f, [left, right], depth)
+            }
             QueryPlan::Set { op, left, right } => {
-                writeln!(f, "{op:?} (merge)")?;
-                sides(f, [left, right])
+                writeln!(f, "{indent}{op:?} (merge)")?;
+                sides(f, [left, right], depth)
             }
             QueryPlan::Divide { left, right, .. } => {
-                writeln!(f, "Divide (each group of the left side against the right)")?;
-                sides(f, [left, right])
+                writeln!(
+                    f,
+                    "{indent}Divide (each group of the left side against the right)"
+                )?;
+                sides(f, [left, right], depth)
             }
             QueryPlan::Reorder { input, names, .. } => {
-                writeln!(f, "Reorder to {} (the table's order)", names.join(", "))?;
-                for line in input
-                    .to_string()
-                    .lines()
-                {
-                    writeln!(f, "  {line}")?;
-                }
-                Ok(())
+                writeln!(
+                    f,
+                    "{indent}Reorder to {} (the table's order)",
+                    names.join(", ")
+                )?;
+                input.explain(f, depth + 1)
             }
+        }
+    }
+
+    /// Whether its rows come out in order from a sorted store. A merge's
+    /// do, each once.
+    fn in_key_order(&self) -> bool {
+        match self {
+            QueryPlan::One(node) => node.in_key_order(),
+            QueryPlan::Set { op, .. } => *op != SetOp::UnionAll,
+            QueryPlan::Divide { .. } | QueryPlan::Reorder { .. } => false,
         }
     }
 }
 
-fn sides(f: &mut fmt::Formatter<'_>, sides: [&Side; 2]) -> fmt::Result {
+fn sides(f: &mut fmt::Formatter<'_>, sides: [&Side; 2], depth: usize) -> fmt::Result {
+    let indent = "  ".repeat(depth + 1);
     for side in sides {
         if side.sort {
-            writeln!(f, "  Sort")?;
+            writeln!(f, "{indent}Sort")?;
         }
-        side.node
-            .explain(f, 1 + usize::from(side.sort))?;
+        side.plan
+            .explain(f, depth + 1 + usize::from(side.sort))?;
     }
     Ok(())
 }
@@ -3591,7 +3684,8 @@ mod tests {
             "CREATE TABLE t ()",
             "CREATE TABLE t (a FLOAT)",
             "SELECT * FROM computers UNION",
-            "SELECT * FROM computers UNION SELECT * FROM consoles UNION SELECT * FROM consoles",
+            "SELECT maker, year FROM computers DIVIDE BY SELECT year FROM consoles DIVIDE BY SELECT year FROM consoles",
+            "SELECT * FROM computers UNION ALL",
         ] {
             assert!(matches!(run(&db, text), Err(Error::Parse(_))), "{text}");
         }
@@ -5199,6 +5293,76 @@ mod tests {
                     .count();
                 assert_eq!(entries, 0);
             }
+        }
+    }
+
+    #[test]
+    fn set_operators_chain_with_sqls_precedence() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE a (n INTEGER)").unwrap();
+            run(&db, "CREATE TABLE b (n INTEGER)").unwrap();
+            run(&db, "CREATE TABLE c (n INTEGER)").unwrap();
+            let fill = |t: &str, ns: &[i64]| {
+                for n in ns {
+                    run(&db, &format!("INSERT INTO {t} VALUES ('{t}{n}', {n})")).unwrap();
+                }
+            };
+            fill("a", &[1, 2, 3]);
+            fill("b", &[2, 3, 4]);
+            fill("c", &[3, 4, 5]);
+            let set = |text: &str| -> Vec<String> { rows(&db, text) };
+            let (a, b, c) = ("SELECT n FROM a", "SELECT n FROM b", "SELECT n FROM c");
+            // INTERSECT first: a ∪ (b ∩ c), not (a ∪ b) ∩ c.
+            assert_eq!(
+                set(&format!("{a} UNION {b} INTERSECT {c}")),
+                ["1", "2", "3", "4"]
+            );
+            assert_eq!(
+                set(&format!("{b} INTERSECT {c} UNION {a}")),
+                ["1", "2", "3", "4"]
+            );
+            // EXCEPT and UNION, left to right: (a − b) ∪ c, and (a ∪ c) − b.
+            assert_eq!(
+                set(&format!("{a} EXCEPT {b} UNION {c}")),
+                ["1", "3", "4", "5"]
+            );
+            assert_eq!(set(&format!("{a} UNION {c} EXCEPT {b}")), ["1", "5"]);
+            // UNION ALL keeps the repeats, and comes out in the sides' order.
+            let Outcome::Rows(found) = run(&db, &format!("{a} UNION ALL {b}")).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(
+                found
+                    .rows
+                    .len(),
+                6
+            );
+            assert_eq!(
+                set(&format!("{a} UNION ALL {b}")),
+                ["1", "2", "2", "3", "3", "4"]
+            );
+            // A UNION ALL under a merge is sorted, and its repeats go there.
+            assert_eq!(
+                set(&format!("{a} UNION ALL {b} UNION {c}")),
+                ["1", "2", "3", "4", "5"]
+            );
+            let Statement::Query(q) = parse(&format!("{a} UNION ALL {b} UNION {c}")).unwrap()
+            else {
+                unreachable!()
+            };
+            let plan = db
+                .plan(&q)
+                .unwrap()
+                .to_string();
+            assert!(
+                plan.starts_with(
+                    "Union (merge)\n  Sort\n    UnionAll (one side after the other)\n"
+                ),
+                "{plan}"
+            );
         }
     }
 }

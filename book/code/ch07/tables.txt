@@ -242,6 +242,59 @@ plan:
 (10 rows)
 rows visited: 28
 
+$ sql DIR "SELECT maker FROM computers UNION ALL SELECT maker FROM consoles" --sorted
+plan:
+  UnionAll (one side after the other)
+    From computers (table 1)
+      Project maker
+        FullScan (scan: the table's keys)
+    From consoles (table 2)
+      Project maker
+        FullScan (scan: the table's keys)
+ maker
+-----------
+ apple
+ atari
+ acorn
+ commodore
+ ibm
+ sinclair
+ atari
+ commodore
+ sega
+ nintendo
+(10 rows)
+rows visited: 10
+
+$ sql DIR "SELECT maker FROM computers UNION SELECT maker FROM consoles INTERSECT SELECT maker FROM consoles WHERE year < 1984" --sorted
+plan:
+  Union (merge)
+    Sort
+      From computers (table 1)
+        Project maker
+          FullScan (scan: the table's keys)
+    Intersect (merge)
+      Sort
+        From consoles (table 2)
+          Project maker
+            FullScan (scan: the table's keys)
+      Sort
+        From consoles (table 2)
+          Project maker
+            Filter year < 1984
+              FullScan (scan: the table's keys)
+ maker
+-----------
+ acorn
+ apple
+ atari
+ commodore
+ ibm
+ nintendo
+ sinclair
+(7 rows)
+rows visited: 14
+
 $ create-race DIR
 8 threads, 250 tables each
                     tables  shared ids  tables on them

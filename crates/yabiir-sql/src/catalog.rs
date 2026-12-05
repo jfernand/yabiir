@@ -1361,9 +1361,10 @@ impl<'a> Database<'a> {
 
     /// Move a test of one table's attribute against a literal into that
     /// table's leaf, below the product, so the tables after it are read only
-    /// for the rows that pass. One test per table, a key's first: a leaf
-    /// takes one condition, and on the key it's a `get` or a range. A table
-    /// a lookup join reads by key keeps its tests above the join.
+    /// for the rows that pass. A test of the key goes first, as the leaf's
+    /// condition, where it's a `get` or a range; the others filter what that
+    /// reads. A table a lookup join reads by key keeps its tests above the
+    /// join.
     fn push_down(
         &self,
         leaves: &mut [Leaf],
@@ -1425,6 +1426,27 @@ impl<'a> Database<'a> {
                 self.store
                     .key_order(),
             )?;
+            while let Some(at) = filters
+                .iter()
+                .position(mine)
+            {
+                let Filter::Compare(i, Check::Literal(test)) = filters.remove(at) else {
+                    unreachable!("found above");
+                };
+                let index = i - range.start;
+                let input = std::mem::replace(&mut leaf.plan, Plan::FullScan);
+                leaf.plan = Plan::Filter {
+                    index,
+                    name: leaf
+                        .table
+                        .schema
+                        .columns[index]
+                        .0
+                        .clone(),
+                    test,
+                    input: Box::new(input),
+                };
+            }
         }
         Ok(())
     }
@@ -4890,6 +4912,54 @@ mod tests {
                 assert!(check(&e), "{text}: {e}");
             }
             assert!(parse("INSERT INTO classics (key, maker, year) VALUES ('a', 'b', 1)").is_err());
+        }
+    }
+
+    #[test]
+    fn every_literal_test_of_a_table_moves_below_the_product() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+            run(&db, "CREATE TABLE computers (maker TEXT, year INTEGER)").unwrap();
+            for (k, since) in [("apple", 1976), ("atari", 1972), ("commodore", 1954)] {
+                run(&db, &format!("INSERT INTO makers VALUES ('{k}', {since})")).unwrap();
+            }
+            for i in 0..30 {
+                let maker = ["apple", "atari", "commodore"][i % 3];
+                let year = 1977 + i % 9;
+                run(
+                    &db,
+                    &format!("INSERT INTO computers VALUES ('k{i:02}', '{maker}', {year})"),
+                )
+                .unwrap();
+            }
+            let text = "SELECT c.key, m.since FROM computers c, makers m WHERE c.maker = m.key \
+                        AND c.year >= 1980 AND c.maker <> 'atari' AND c.year < 1984 AND m.since < 1975";
+            let planned = db
+                .plan(&match parse(text).unwrap() {
+                    Statement::Query(q) => q,
+                    _ => unreachable!(),
+                })
+                .unwrap()
+                .to_string();
+            // All three of computers' tests in its leaf. makers' goes in its
+            // own, or stays above the join when makers is looked up by key.
+            let leaf_tests = planned
+                .lines()
+                .filter(|l| {
+                    let l = l.trim_start();
+                    l.starts_with("Filter year") || l.starts_with("Filter maker")
+                })
+                .count();
+            assert_eq!(leaf_tests, 3, "{planned}");
+            assert!(planned.contains("since < 1975"), "{planned}");
+            let as_written = Database::open(&store)
+                .unwrap()
+                .with_join(JoinMethod::Product);
+            assert_eq!(rows(&db, text), rows(&as_written, text));
+            assert!(!rows(&db, text).is_empty());
         }
     }
 }

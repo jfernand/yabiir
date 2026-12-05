@@ -192,6 +192,8 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   the product in `book/code/ch11/` (a short run, not a campaign: n ≤ 10,000, product only at 1,000).
   Later (2026-12-04): a test of one table against a literal is pushed into its leaf, below the
   product (Chapter 10's todo); `--join=product` means the plan as written.
+  Later (2026-12-05): every such test moves down, the key's first as the leaf's condition, the rest as
+  `Filter` nodes over it.
 
 ### D5. Integrity constraints — foreign keys
 

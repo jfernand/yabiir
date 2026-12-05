@@ -254,9 +254,9 @@ rows visited: 8
 The same four rows. It reads 8 records where the plan as written read 20: four computers, then four
 more for the one that passed. This is _pushing down_ a selection, the oldest rewrite there is, because
 σ and × commute: $sigma_p (R times S) = sigma_p (R) times S$ when $p$ names only `R`. A test on a key
-becomes a `get` or a range, as in @ch-sql. A leaf takes one test, so a second test on the same table
-stays above. So does a test on a table a lookup reads by key, because the lookup never runs the
-leaf's plan.
+becomes a `get` or a range, as in @ch-sql, and goes first. Any other tests on the same table move down
+too, each a `Filter` over what the first one reads. A test on a table a lookup reads by key stays
+above, because the lookup never runs the leaf's plan.
 
 == What they cost
 
@@ -319,5 +319,4 @@ That's a join: σ over ×, computed without building ×.
 
 #todo(
   [Joins of three or more tables, and choosing their order.],
-  [More than one test pushed into a table, which needs a leaf to take more than one condition.],
 )

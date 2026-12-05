@@ -206,7 +206,7 @@ CREATE TABLE games (title TEXT, title INTEGER)
 error: there is already an attribute title
 
 INSERT INTO tables VALUES ('games', 3, 'title text')
-error: tables is written only by CREATE TABLE and DROP TABLE
+error: tables is written only by CREATE TABLE, CREATE INDEX and DROP TABLE
 
 SELECT * FROM games
 error: no table named games
@@ -214,8 +214,8 @@ error: no table named games
 
 An `INSERT` into the catalog would describe a table without giving it an id from the counter, and an
 `UPDATE` could change the attributes of a table whose rows are already written in the old ones. So
-`tables` can be read by any statement and written only by `CREATE TABLE`, and by `DROP TABLE`,
-below. There is no `ALTER TABLE`: a table's rows are written in its attributes, and changing them
+`tables` can be read by any statement and written only by `CREATE TABLE`, by `DROP TABLE`, below,
+and by the `CREATE INDEX` of @ch-secondary. There is no `ALTER TABLE`: a table's rows are written in its attributes, and changing them
 means rewriting every row or keeping, with each row, the attributes it was written in.
 
 The `attributes` field is a list, stored as text, and a relation in first normal form wouldn't hold
@@ -508,8 +508,8 @@ others.
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 4
-// body: 3284291ca88f
+// revision: 5
+// body: 719e3893089f
 // activity: 2026-12-02 | r1 | stage | yabiir | note | tracking started at research-done
 // activity: 2026-12-02 | r1 | stage | yabiir | note | new chapter, not reviewed by the author
 // chapter-status:end

@@ -74,7 +74,7 @@ $ sql DIR "INSERT INTO consoles VALUES ('c64', 'commodore', 1990)"
 inserted 1 row
 
 $ sql DIR "INSERT INTO tables VALUES ('games', 3, 'title text')"
-error: tables is written only by CREATE TABLE and DROP TABLE
+error: tables is written only by CREATE TABLE, CREATE INDEX and DROP TABLE
 
 $ sql DIR "SELECT * FROM consoles"
 plan:
@@ -308,7 +308,7 @@ $ sql DIR "SELECT * FROM notes"
 error: no table named notes
 
 $ sql DIR "DROP TABLE tables"
-error: tables is written only by CREATE TABLE and DROP TABLE
+error: tables is written only by CREATE TABLE, CREATE INDEX and DROP TABLE
 
 $ sql DIR "SELECT * FROM tables"
 plan:

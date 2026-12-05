@@ -51,7 +51,7 @@ use crate::parse::{ParseError, Parser, Token, tokenize};
 use crate::table::{
     self, Cmp, Condition, Datum, Delete, Deleted, Domain, Error, Extent, Fields, Guard, Held, Hold,
     Insert, Plan, Rows, Schema, Select, Sql, Test, Update, UpdatePlan, Updated, WRITE_ATTEMPTS,
-    back_off,
+    back_off, index_entry, index_id, index_range,
 };
 
 /// The catalog's own table.
@@ -69,6 +69,8 @@ pub enum Statement {
     Update(Update),
     /// `DROP TABLE name`.
     Drop(String),
+    /// `CREATE INDEX ON table (attribute)`.
+    CreateIndex { table: String, attribute: String },
 }
 
 /// `CREATE TABLE name (attributes)`.
@@ -80,6 +82,8 @@ pub struct Create {
     pub references: Vec<(String, String)>,
     /// The foreign keys declared `ON DELETE CASCADE`.
     pub cascade: Vec<String>,
+    /// The attributes declared `INDEXED`.
+    pub indexed: Vec<String>,
 }
 
 /// `INSERT INTO table [(attributes)] query`: relational assignment, all of
@@ -240,7 +244,15 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
         next: 0,
     };
     let statement = if p.is_word("CREATE") {
-        Statement::Create(create(&mut p)?)
+        let start = p.next;
+        p.advance();
+        let index = p.is_word("INDEX");
+        p.next = start;
+        if index {
+            create_index(&mut p)?
+        } else {
+            Statement::Create(create(&mut p)?)
+        }
     } else if p.is_word("SELECT") {
         Statement::Query(query(&mut p)?)
     } else if p.is_word("INSERT") {
@@ -310,29 +322,72 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
         return Err(p.error("'('"));
     }
     p.advance();
-    let (attributes, references, cascade) = attributes(p)?;
+    let Attributes {
+        attributes,
+        references,
+        cascade,
+        indexed,
+    } = attributes(p)?;
     if *p.peek() != Token::RightParen {
         return Err(p.error("',' or ')'"));
     }
     p.advance();
+    // A new table is empty: an index being built is built.
+    let indexed = indexed
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     Ok(Create {
         table,
         attributes,
         references,
         cascade,
+        indexed,
     })
 }
 
-/// The attributes, the foreign keys among them, and those of the foreign
-/// keys declared `ON DELETE CASCADE`.
-type Attributes = (Vec<(String, Domain)>, Vec<(String, String)>, Vec<String>);
+/// `CREATE INDEX ON table (attribute)`.
+fn create_index(p: &mut Parser) -> Result<Statement, ParseError> {
+    p.expect_word("CREATE")?;
+    p.expect_word("INDEX")?;
+    p.expect_word("ON")?;
+    let table = table::name(p, "a table")?.to_ascii_lowercase();
+    if *p.peek() != Token::LeftParen {
+        return Err(p.error("'('"));
+    }
+    p.advance();
+    let attribute = table::name(p, "an attribute")?.to_ascii_lowercase();
+    if *p.peek() != Token::RightParen {
+        return Err(p.error("')'"));
+    }
+    p.advance();
+    Ok(Statement::CreateIndex { table, attribute })
+}
+
+/// The attributes, the foreign keys among them, those of the foreign keys
+/// declared `ON DELETE CASCADE`, and the indexed ones, each with whether
+/// its index is complete (`INDEXED`) or being built (`INDEXING`).
+struct Attributes {
+    attributes: Vec<(String, Domain)>,
+    references: Vec<(String, String)>,
+    cascade: Vec<String>,
+    indexed: Vec<(String, bool)>,
+}
 
 fn attributes(p: &mut Parser) -> Result<Attributes, ParseError> {
     let mut out = Vec::new();
     let mut references = Vec::new();
     let mut cascade = Vec::new();
+    let mut indexed = Vec::new();
     loop {
         let (name, domain) = attribute(p)?;
+        for (word, complete) in [("INDEXED", true), ("INDEXING", false)] {
+            if p.is_word(word) {
+                p.advance();
+                indexed.push((name.clone(), complete));
+                break;
+            }
+        }
         if p.is_word("REFERENCES") {
             p.advance();
             references.push((
@@ -348,7 +403,12 @@ fn attributes(p: &mut Parser) -> Result<Attributes, ParseError> {
         }
         out.push((name, domain));
         if *p.peek() != Token::Comma {
-            return Ok((out, references, cascade));
+            return Ok(Attributes {
+                attributes: out,
+                references,
+                cascade,
+                indexed,
+            });
         }
         p.advance();
     }
@@ -721,6 +781,30 @@ pub struct Table {
     /// The foreign keys, by index, whose rows go when the row they name
     /// goes, instead of keeping it.
     pub cascade: Vec<usize>,
+    /// The attributes, by index, with a complete index the planner can use.
+    pub indexed: Vec<usize>,
+    /// The attributes whose index `CREATE INDEX` is building: writes keep
+    /// it, and the planner doesn't use it yet.
+    pub building: Vec<usize>,
+    /// The version of the table's row in the catalog when it was read.
+    pub version: u64,
+}
+
+impl Table {
+    /// The attributes whose index entries a write keeps: the foreign keys,
+    /// and the indexed ones.
+    fn kept(&self) -> Vec<usize> {
+        let mut kept: Vec<usize> = self
+            .references
+            .iter()
+            .map(|(i, _)| *i)
+            .chain(self.indexed.iter().copied())
+            .chain(self.building.iter().copied())
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+        kept
+    }
 }
 
 /// A store that holds tables.
@@ -762,6 +846,12 @@ pub enum Outcome {
     Updated(Updated),
     /// The table dropped, and how many of its rows went with it.
     Dropped { table: String, rows: usize },
+    /// The index created, and how many rows it has entries for.
+    Indexed {
+        table: String,
+        attribute: String,
+        rows: usize,
+    },
     Rows(Rows),
 }
 
@@ -773,6 +863,9 @@ fn catalog_table() -> Table {
         schema: Schema::new(&[("id", Domain::Integer), ("attributes", Domain::Text)]),
         references: Vec::new(),
         cascade: Vec::new(),
+        indexed: Vec::new(),
+        building: Vec::new(),
+        version: 0,
     }
 }
 
@@ -788,6 +881,17 @@ fn describe_table(table: &Table) -> String {
         .skip(1)
     {
         let mut part = describe(std::slice::from_ref(column));
+        if table
+            .indexed
+            .contains(&i)
+        {
+            part.push_str(" indexed");
+        } else if table
+            .building
+            .contains(&i)
+        {
+            part.push_str(" indexing");
+        }
         if let Some((_, target)) = table
             .references
             .iter()
@@ -807,12 +911,17 @@ fn describe_table(table: &Table) -> String {
 }
 
 /// A table, from its row in the catalog.
-fn table_from_row(name: String, id: i64, text: &str) -> Result<Table, Error> {
+fn table_from_row(name: String, id: i64, text: &str, version: u64) -> Result<Table, Error> {
     let mut p = Parser {
         tokens: tokenize(text)?,
         next: 0,
     };
-    let (attributes, references, cascade) = attributes(&mut p)?;
+    let Attributes {
+        attributes,
+        references,
+        cascade,
+        indexed,
+    } = attributes(&mut p)?;
     end(&p)?;
     let schema = schema_of(&attributes)?;
     let references = references
@@ -823,12 +932,24 @@ fn table_from_row(name: String, id: i64, text: &str) -> Result<Table, Error> {
         .iter()
         .map(|attribute| schema.index_of(attribute))
         .collect::<Result<_, Error>>()?;
+    let (mut complete, mut building) = (Vec::new(), Vec::new());
+    for (attribute, done) in indexed {
+        let i = schema.index_of(&attribute)?;
+        if done {
+            complete.push(i);
+        } else {
+            building.push(i);
+        }
+    }
     Ok(Table {
         name,
         id,
         schema,
         references,
         cascade,
+        indexed: complete,
+        building,
+        version,
     })
 }
 
@@ -938,9 +1059,9 @@ impl<'a> Database<'a> {
         if name == CATALOG {
             return Ok(catalog_table());
         }
-        let Some(value) = self
+        let Some(yabiir::Versioned { value, version }) = self
             .store
-            .get(&self.catalog_key(&name))?
+            .get_versioned(&self.catalog_key(&name))?
         else {
             return Err(Error::UnknownTable(name));
         };
@@ -955,7 +1076,7 @@ impl<'a> Database<'a> {
         let [Datum::Integer(id), Datum::Text(text)] = row.as_slice() else {
             unreachable!("decode checks the domains");
         };
-        table_from_row(name, *id, text)
+        table_from_row(name, *id, text, version)
     }
 
     /// Every table with a foreign key that references `name`, and the
@@ -974,13 +1095,15 @@ impl<'a> Database<'a> {
             let [Datum::Text(table), Datum::Integer(id), Datum::Text(text)] = row.as_slice() else {
                 unreachable!("decode checks the domains");
             };
-            let table = table_from_row(table.clone(), *id, text)?;
+            let table = table_from_row(table.clone(), *id, text, 0)?;
             for (i, target) in table
                 .references
                 .clone()
             {
                 if target == name {
-                    out.push((table.clone(), i));
+                    // Read again on its own, for the version a write of it
+                    // checks.
+                    out.push((self.table(&table.name)?, i));
                 }
             }
         }
@@ -1046,6 +1169,14 @@ impl<'a> Database<'a> {
             .iter()
             .map(|attribute| schema.index_of(attribute))
             .collect::<Result<Vec<usize>, Error>>()?;
+        let mut indexed = Vec::new();
+        for attribute in &create.indexed {
+            let i = schema.index_of(attribute)?;
+            if i == 0 {
+                return Err(Error::KeyIndexed(create.table.clone()));
+            }
+            indexed.push(i);
+        }
         let counter = self.counter_key();
         let mut targets: Vec<&String> = create
             .references
@@ -1101,6 +1232,9 @@ impl<'a> Database<'a> {
                 schema: schema.clone(),
                 references: references.clone(),
                 cascade: cascade.clone(),
+                indexed: indexed.clone(),
+                building: Vec::new(),
+                version: 0,
             };
             let mut batch = vec![
                 Op::Check {
@@ -1212,6 +1346,268 @@ impl<'a> Database<'a> {
                 .wait()?;
         }
         Ok(count)
+    }
+
+    /// Build an index on `attribute` of `table`, while other statements
+    /// write the table, in three steps. First the catalog says the index is
+    /// being built: from then on every write keeps its entries, and a write
+    /// planned before fails its check of the catalog row and is planned
+    /// again. Then each row already there gets its entry, a page at a time,
+    /// each with a check of the version the row was read at, so a row that
+    /// changed is read again. Last, the catalog says the index is complete,
+    /// and the planner can use it. A foreign key has its entries already.
+    /// Stopped halfway, the index stays unused, and `CREATE INDEX` again
+    /// finishes it.
+    pub fn create_index(&self, name: &str, attribute: &str) -> Result<usize, Error> {
+        let key = self.catalog_key(&name.to_ascii_lowercase());
+        // Write the catalog row of `table` with `change` made, if the row is
+        // unchanged since it was read.
+        let change = |what: &dyn Fn(&mut Table, usize) -> Result<bool, Error>| -> Result<(Table, usize), Error> {
+            for attempt in 0..WRITE_ATTEMPTS {
+                let mut table = self.writable(name)?;
+                let i = table
+                    .schema
+                    .index_of(attribute)?;
+                if i == 0 {
+                    return Err(Error::KeyIndexed(table.name));
+                }
+                let version = table.version;
+                if !what(&mut table, i)? {
+                    return Ok((table, i));
+                }
+                let batch = vec![
+                    Op::Check {
+                        key: key.clone(),
+                        cond: Cond::Version(version),
+                    },
+                    self.catalog_row(&table)?,
+                ];
+                match self
+                    .store
+                    .write_batch(batch)
+                    .wait()
+                {
+                    Ok(_) => return Ok((table, i)),
+                    Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+        };
+        let (table, i) = change(&|table, i| {
+            if table
+                .indexed
+                .contains(&i)
+            {
+                return Err(Error::IndexExists(format!("{}.{attribute}", table.name)));
+            }
+            if table
+                .building
+                .contains(&i)
+            {
+                return Ok(false);
+            }
+            if table
+                .references
+                .iter()
+                .any(|(j, _)| *j == i)
+            {
+                table
+                    .indexed
+                    .push(i);
+            } else {
+                table
+                    .building
+                    .push(i);
+            }
+            Ok(true)
+        })?;
+        let rows = self.stored_keys(table.id)?;
+        let count = rows.len();
+        if table
+            .indexed
+            .contains(&i)
+        {
+            return Ok(count);
+        }
+        let extent = self.extent(&table);
+        for page in rows.chunks(DROP_PAGE) {
+            let mut done = false;
+            for attempt in 0..WRITE_ATTEMPTS {
+                let mut batch = Vec::new();
+                for stored in page {
+                    let Some(current) = self
+                        .store
+                        .get_versioned(stored)?
+                    else {
+                        continue;
+                    };
+                    let row = extent.row(&table.schema, stored, &current.value)?;
+                    let Datum::Text(k) = &row[0] else {
+                        unreachable!("a key is text");
+                    };
+                    batch.push(Op::Check {
+                        key: stored.clone(),
+                        cond: Cond::Version(current.version),
+                    });
+                    batch.push(Op::Put {
+                        key: index_entry(table.id, i, &row[i], k),
+                        value: Vec::new(),
+                    });
+                }
+                if batch.is_empty() {
+                    done = true;
+                    break;
+                }
+                match self
+                    .store
+                    .write_batch(batch)
+                    .wait()
+                {
+                    Ok(_) => {
+                        done = true;
+                        break;
+                    }
+                    Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if !done {
+                return Err(Error::TooManyConflicts(WRITE_ATTEMPTS));
+            }
+        }
+        change(&|table, i| {
+            let Some(at) = table
+                .building
+                .iter()
+                .position(|&j| j == i)
+            else {
+                return Ok(false);
+            };
+            table
+                .building
+                .remove(at);
+            table
+                .indexed
+                .push(i);
+            table
+                .indexed
+                .sort_unstable();
+            Ok(true)
+        })?;
+        Ok(count)
+    }
+
+    /// `plan`, a plan of `table`, reading the index of one of its tests
+    /// instead of every row, when that reads fewer records: the entries
+    /// that pass, counted in the keydir without reading one, and a `get`
+    /// for each, against the table's rows. Only in a sorted store, where
+    /// an index is a range, and only a complete index the catalog records.
+    fn with_index(&self, table: &Table, plan: Plan) -> Plan {
+        if table
+            .indexed
+            .is_empty()
+            || self
+                .store
+                .key_order()
+                != KeyOrder::Sorted
+        {
+            return plan;
+        }
+        match plan {
+            Plan::Project {
+                indices,
+                names,
+                input,
+            } => {
+                return Plan::Project {
+                    indices,
+                    names,
+                    input: Box::new(self.with_index(table, *input)),
+                };
+            }
+            Plan::Distinct(input) => {
+                return Plan::Distinct(Box::new(self.with_index(table, *input)));
+            }
+            _ => {}
+        }
+        // A chain of filters over a scan of every row.
+        let mut tests = Vec::new();
+        let mut at = plan;
+        while let Plan::Filter {
+            index,
+            name,
+            test,
+            input,
+        } = at
+        {
+            tests.push((index, name, test));
+            at = *input;
+        }
+        let rebuild = |base: Plan, tests: Vec<(usize, String, Test)>| {
+            tests
+                .into_iter()
+                .rev()
+                .fold(base, |input, (index, name, test)| Plan::Filter {
+                    index,
+                    name,
+                    test,
+                    input: Box::new(input),
+                })
+        };
+        if at != Plan::FullScan {
+            return rebuild(at, tests);
+        }
+        let best = tests
+            .iter()
+            .enumerate()
+            .filter(|(_, (i, _, _))| {
+                table
+                    .indexed
+                    .contains(i)
+            })
+            .filter_map(|(k, (i, _, test))| {
+                let (low, high) = index_range(table.id, *i, test)?;
+                let n = self
+                    .store
+                    .count(
+                        low.as_ref()
+                            .map(Vec::as_slice),
+                        high.as_ref()
+                            .map(Vec::as_slice),
+                    );
+                Some((n, k))
+            })
+            .min();
+        let rows = self.table_rows(table.id) as f64;
+        match best {
+            Some((n, k)) if n as f64 * (1.0 + GET_COST) < rows => {
+                let (attribute, name, test) = tests.remove(k);
+                rebuild(
+                    Plan::IndexScan {
+                        attribute,
+                        name,
+                        test,
+                    },
+                    tests,
+                )
+            }
+            _ => rebuild(Plan::FullScan, tests),
+        }
+    }
+
+    /// How many rows table `id` has, counted in the keydir.
+    fn table_rows(&self, id: i64) -> usize {
+        let prefix = encode_key(&[Datum::Integer(id)]);
+        let (start, end) = prefix_range(&prefix);
+        self.store
+            .count(
+                start
+                    .as_ref()
+                    .map(Vec::as_slice),
+                end.as_ref()
+                    .map(Vec::as_slice),
+            )
     }
 
     /// Every stored key that starts with `prefix`: a range of a sorted
@@ -1636,6 +2032,9 @@ impl<'a> Database<'a> {
                 schema: Schema { columns },
                 references: Vec::new(),
                 cascade: Vec::new(),
+                indexed: Vec::new(),
+                building: Vec::new(),
+                version: 0,
             },
             alias: None,
             plan: Plan::FullScan,
@@ -1687,6 +2086,7 @@ impl<'a> Database<'a> {
             self.store
                 .key_order(),
         )?;
+        let plan = self.with_index(&table, plan);
         Ok(Leaf {
             table,
             alias: None,
@@ -2026,6 +2426,8 @@ impl<'a> Database<'a> {
                     input: Box::new(input),
                 };
             }
+            let plan = std::mem::replace(&mut leaf.plan, Plan::FullScan);
+            leaf.plan = self.with_index(&leaf.table, plan);
         }
         Ok(())
     }
@@ -3185,9 +3587,25 @@ impl<'a> Database<'a> {
         Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
     }
 
-    /// Run one statement.
+    /// Run one statement. A write that finds its table changed in the
+    /// catalog since it was planned is planned again.
     pub fn run(&self, statement: &Statement) -> Result<Outcome, Error> {
+        for attempt in 0..WRITE_ATTEMPTS {
+            match self.run_once(statement) {
+                Err(Error::CatalogChanged(_)) => back_off(attempt),
+                done => return done,
+            }
+        }
+        Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+    }
+
+    fn run_once(&self, statement: &Statement) -> Result<Outcome, Error> {
         Ok(match statement {
+            Statement::CreateIndex { table, attribute } => Outcome::Indexed {
+                rows: self.create_index(table, attribute)?,
+                table: table.clone(),
+                attribute: attribute.clone(),
+            },
             Statement::Create(c) => Outcome::Created(self.create(c)?),
             Statement::Query(q) => Outcome::Rows(self.execute(&self.plan(q)?)?),
             Statement::Insert(i) => {
@@ -3248,24 +3666,6 @@ const GET_COST: f64 = 2.0;
 
 /// How many deletes `DROP TABLE` puts in one batch.
 const DROP_PAGE: usize = 1000;
-
-/// The prefix of the index entries of table `id`. Rows are under `id`,
-/// which is never negative, so the two never share a key.
-fn index_id(id: i64) -> i64 {
-    -1 - id
-}
-
-/// The stored key of the index entry that says the row with key `key` of
-/// table `table` has `value` in its foreign key `attribute`. The entry has no
-/// value: its key is all it says.
-fn reference_entry(table: i64, attribute: usize, value: &str, key: &str) -> Vec<u8> {
-    encode_key(&[
-        Datum::Integer(index_id(table)),
-        Datum::Integer(attribute as i64),
-        Datum::Text(value.into()),
-        Datum::Text(key.into()),
-    ])
-}
 
 impl Constraints<'_, '_> {
     /// The keys of the rows of `other` whose foreign key `i` names `key`,
@@ -3375,15 +3775,53 @@ impl Guard for Constraints<'_, '_> {
             Datum::Text(t) => t.clone(),
             Datum::Integer(_) => unreachable!("keys and foreign keys are text"),
         };
-        // The index of each foreign key: one entry per row, removed and
-        // added with it.
-        for (i, _) in &self.targets {
+        // The batch checks that the table's row in the catalog is the one
+        // the statement was planned with: an index created since has to be
+        // kept, so the statement is planned again.
+        let stored = self
+            .db
+            .catalog_key(
+                &self
+                    .table
+                    .name,
+            );
+        if !held.has_catalog(&stored) {
+            let now = self
+                .db
+                .store
+                .get_versioned(&stored)?
+                .map(|v| v.version);
+            if now
+                != Some(
+                    self.table
+                        .version,
+                )
+            {
+                return Err(Error::CatalogChanged(
+                    self.table
+                        .name
+                        .clone(),
+                ));
+            }
+            held.catalog(
+                stored,
+                self.table
+                    .version,
+            );
+        }
+        // The index of each foreign key and of each indexed attribute: one
+        // entry per row, removed and added with it.
+        for i in self
+            .table
+            .kept()
+        {
+            let i = &i;
             let entry = |row: &[Datum]| {
-                reference_entry(
+                index_entry(
                     self.table
                         .id,
                     *i,
-                    &text(row, *i),
+                    &row[*i],
                     &text(row, 0),
                 )
             };
@@ -3982,6 +4420,7 @@ pub enum QueryPlan {
 fn in_key_order(plan: &Plan) -> bool {
     match plan {
         Plan::FullScan | Plan::Get(_) | Plan::RangeScan(..) => true,
+        Plan::IndexScan { .. } => false,
         Plan::Filter { input, .. } | Plan::Distinct(input) => in_key_order(input),
         Plan::Project { indices, input, .. } => indices.first() == Some(&0) && in_key_order(input),
     }
@@ -4665,7 +5104,7 @@ mod tests {
             ),
             (
                 "DELETE FROM tables",
-                "tables is written only by CREATE TABLE and DROP TABLE",
+                "tables is written only by CREATE TABLE, CREATE INDEX and DROP TABLE",
             ),
             (
                 "SELECT key FROM computers UNION SELECT year FROM consoles",
@@ -6407,6 +6846,183 @@ mod tests {
                 .with_join(JoinMethod::Product);
             assert_eq!(rows(&db, text), rows(&as_written, text));
             assert!(!rows(&db, text).is_empty());
+        }
+    }
+
+    /// The entries of the index on attribute `i` of `table`, and what the
+    /// rows say they should be, as (value, key) pairs.
+    fn index_and_rows(db: &Database, store: &Engine, table: &str, i: usize) -> (Vec<String>, Vec<String>) {
+        let table = db.table(table).unwrap();
+        let prefix = encode_key(&[Datum::Integer(index_id(table.id)), Datum::Integer(i as i64)]);
+        let mut entries: Vec<String> = store
+            .list_keys()
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.starts_with(&prefix))
+            .map(|k| {
+                let parts = crate::key::decode_key(&k).unwrap();
+                format!("{}|{}", parts[2], parts[3])
+            })
+            .collect();
+        entries.sort();
+        let Outcome::Rows(found) = run(db, &format!("SELECT * FROM {}", table.name)).unwrap() else {
+            unreachable!()
+        };
+        let mut rows: Vec<String> = found
+            .rows
+            .iter()
+            .map(|row| format!("{}|{}", row[i], row[0]))
+            .collect();
+        rows.sort();
+        (entries, rows)
+    }
+
+    #[test]
+    fn create_index_is_recorded_kept_and_used() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+            run(&db, "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)").unwrap();
+            for m in 0..5 {
+                run(&db, &format!("INSERT INTO makers VALUES ('m{m}', {})", 1950 + m)).unwrap();
+            }
+            let mut model: std::collections::BTreeMap<String, (String, i64)> = Default::default();
+            for n in 0..300i64 {
+                let (k, m, y) = (format!("k{n:03}"), format!("m{}", n % 5), 1970 + (n * 7) % 30);
+                run(&db, &format!("INSERT INTO computers VALUES ('{k}', '{m}', {y})")).unwrap();
+                model.insert(k, (m, y));
+            }
+            // A write planned before the index, and written after it, finds
+            // the catalog changed; run again, it keeps the index.
+            let stale = db.table("computers").unwrap();
+            assert!(matches!(
+                run(&db, "CREATE INDEX ON computers (year)").unwrap(),
+                Outcome::Indexed { rows: 300, .. }
+            ));
+            let Statement::Insert(late) = parse("INSERT INTO computers VALUES ('late', 'm1', 1999)").unwrap() else {
+                unreachable!()
+            };
+            assert!(matches!(
+                table::insert_in(&late.values, &stale.schema, db.extent(&stale), &db.guard(&stale).unwrap()),
+                Err(Error::CatalogChanged(_))
+            ));
+            run(&db, "INSERT INTO computers VALUES ('late', 'm1', 1999)").unwrap();
+            model.insert("late".into(), ("m1".into(), 1999));
+            assert!(rows(&db, "SELECT * FROM tables").contains(
+                &"computers|2|maker text references makers, year integer indexed".into()
+            ));
+            assert!(matches!(run(&db, "CREATE INDEX ON computers (year)"), Err(Error::IndexExists(_))));
+            assert!(matches!(run(&db, "CREATE INDEX ON computers (key)"), Err(Error::KeyIndexed(_))));
+            assert!(matches!(run(&db, "CREATE INDEX ON computers (colour)"), Err(Error::NoSuchField(_))));
+            // A foreign key has its entries already: complete at once.
+            run(&db, "CREATE INDEX ON computers (maker)").unwrap();
+            assert!(rows(&db, "SELECT attributes FROM tables WHERE key = 'computers'")
+                == ["maker text indexed references makers, year integer indexed"]);
+            // Writes keep both indices.
+            run(&db, "UPDATE computers SET year = 2001 WHERE key = 'k001'").unwrap();
+            run(&db, "UPDATE computers SET maker = 'm4' WHERE key = 'k002'").unwrap();
+            run(&db, "DELETE FROM computers WHERE key = 'k003'").unwrap();
+            run(&db, "INSERT INTO computers VALUES ('k999', 'm0', 2001)").unwrap();
+            model.get_mut("k001").unwrap().1 = 2001;
+            model.get_mut("k002").unwrap().0 = "m4".into();
+            model.remove("k003");
+            model.insert("k999".into(), ("m0".into(), 2001));
+            for i in [1, 2] {
+                let (entries, rows) = index_and_rows(&db, &store, "computers", i);
+                assert_eq!(entries, rows, "{order:?}: attribute {i}");
+            }
+            type Pred = fn(i64) -> bool;
+            let cases: [(&str, Pred, bool); 8] = [
+                ("year = 1982", |y| y == 1982, true),
+                ("year = 2001", |y| y == 2001, true),
+                ("year < 1972", |y| y < 1972, true),
+                ("year <= 1972", |y| y <= 1972, true),
+                ("year > 1997", |y| y > 1997, true),
+                ("year >= 1997", |y| y >= 1997, true),
+                ("year BETWEEN 1980 AND 1981", |y| (1980..=1981).contains(&y), true),
+                ("year <> 1982", |y| y != 1982, false),
+            ];
+            for (test, pass, indexable) in cases {
+                let text = format!("SELECT key FROM computers WHERE {test}");
+                let expected: Vec<String> = model
+                    .iter()
+                    .filter(|(_, (_, y))| pass(*y))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                assert_eq!(rows(&db, &text), expected, "{order:?}: {text}");
+                let Statement::Query(q) = parse(&text).unwrap() else { unreachable!() };
+                let plan = db.plan(&q).unwrap().to_string();
+                let used = plan.contains("IndexScan year");
+                assert_eq!(used, indexable && order == KeyOrder::Sorted, "{order:?}: {plan}");
+                if used {
+                    let Outcome::Rows(found) = run(&db, &text).unwrap() else { unreachable!() };
+                    assert_eq!(found.visited, 2 * expected.len(), "{text}: an entry and a row each");
+                }
+            }
+            // Below a join too, and an index too wide to pay is left alone.
+            let join = "SELECT c.key, m.since FROM computers c, makers m WHERE c.maker = m.key AND c.year = 1982";
+            let Statement::Query(q) = parse(join).unwrap() else { unreachable!() };
+            let plan = db.plan(&q).unwrap().to_string();
+            assert_eq!(plan.contains("IndexScan year = 1982"), order == KeyOrder::Sorted, "{plan}");
+            let wide = "SELECT key FROM computers WHERE year > 1970";
+            let Statement::Query(q) = parse(wide).unwrap() else { unreachable!() };
+            assert!(!db.plan(&q).unwrap().to_string().contains("IndexScan"));
+            // Declared with the table, an index starts complete.
+            run(&db, "CREATE TABLE games (year INTEGER INDEXED)").unwrap();
+            run(&db, "INSERT INTO games VALUES ('elite', 1984)").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT attributes FROM tables WHERE key = 'games'"),
+                ["year integer indexed"]
+            );
+            let (entries, rows_said) = index_and_rows(&db, &store, "games", 1);
+            assert_eq!(entries, rows_said);
+            // DROP TABLE takes the entries.
+            let games = db.table("games").unwrap();
+            run(&db, "DROP TABLE games").unwrap();
+            let prefix = encode_key(&[Datum::Integer(index_id(games.id))]);
+            assert!(!store.list_keys().unwrap().iter().any(|k| k.starts_with(&prefix)));
+        }
+    }
+
+    #[test]
+    fn an_index_built_while_rows_change_misses_none() {
+        for round in 0..6u64 {
+            let dir = TempDir::new();
+            let store = open(&dir, KeyOrder::Sorted);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE computers (maker TEXT, year INTEGER)").unwrap();
+            for n in 0..400 {
+                run(&db, &format!("INSERT INTO computers VALUES ('k{n:03}', 'm{}', {})", n % 7, 1970 + n % 30))
+                    .unwrap();
+            }
+            std::thread::scope(|s| {
+                for w in 0..3u64 {
+                    let db = &db;
+                    s.spawn(move || {
+                        for n in 0..150u64 {
+                            let k = (n * 37 + w * 101 + round * 7) % 600;
+                            let text = match (n + w) % 3 {
+                                0 => format!("INSERT INTO computers VALUES ('k{k:03}', 'm{w}', {})", 1990 + n % 9),
+                                1 => format!("UPDATE computers SET year = {} WHERE key = 'k{k:03}'", 2000 + n % 9),
+                                _ => format!("DELETE FROM computers WHERE key = 'k{k:03}'"),
+                            };
+                            match run(db, &text) {
+                                Ok(_) | Err(Error::DuplicateKey(_)) => {}
+                                Err(e) => panic!("{text}: {e}"),
+                            }
+                        }
+                    });
+                }
+                run(&db, "CREATE INDEX ON computers (year)").unwrap();
+            });
+            assert_eq!(
+                rows(&db, "SELECT attributes FROM tables WHERE key = 'computers'"),
+                ["maker text, year integer indexed"]
+            );
+            let (entries, rows_said) = index_and_rows(&db, &store, "computers", 2);
+            assert_eq!(entries, rows_said, "round {round}");
         }
     }
 

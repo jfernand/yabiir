@@ -64,6 +64,9 @@ fn main() {
         Ok(Outcome::Inserted(n)) => println!("inserted {n} {}", rows_word(n)),
         Ok(Outcome::Deleted(d)) => println!("deleted {} {}", d.rows, rows_word(d.rows)),
         Ok(Outcome::Updated(u)) => println!("updated {} {}", u.rows, rows_word(u.rows)),
+        Ok(Outcome::Indexed { table, attribute, rows }) => {
+            println!("indexed {table}.{attribute}: {rows} {}", rows_word(rows))
+        }
         Ok(Outcome::Dropped { table, rows }) => {
             println!("dropped table {table} and its {rows} {}", rows_word(rows))
         }

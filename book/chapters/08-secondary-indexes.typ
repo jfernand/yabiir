@@ -117,8 +117,9 @@ of @ch-sorted. The first part of each key says which range it belongs to:#footno
 (2 + i, value, key)     → nothing: index i says this row has this value
 ```
 
-These are table ids, as in @ch-tables: the rows are table 1 and index `i` is table `2 + i`. The
-catalog doesn't record the indices yet, so the program that opens the store has to know them.
+These are table ids, as in @ch-tables: the rows are table 1 and index `i` is table `2 + i`. The layer
+is a library, and the program that opens the store has to know the indices. The end of the chapter
+puts them in the catalog.
 
 Maintenance lives in this layer, so a program can't write a row and forget its index. An insert is
 one batch: a check that the key is absent, the row, and one entry per index. A change reads the row
@@ -192,6 +193,116 @@ no version check   5000             4958
 version check      5000                0
 ```]
 
+== In the catalog
+
+The catalog of @ch-tables can hold the indices, so that every write keeps them and the planner uses
+them without a program asking. `CREATE INDEX` records one as a word in the table's row of the catalog.
+Sixty computers, two for each year from 1970 to 1999, in a sorted store:
+
+#output(title: "$ sql DIR \"…\" --sorted", size: 6.8pt)[```
+SELECT key, maker FROM computers WHERE year = 1982
+plan:
+  From computers (table 1)
+    Project key, maker
+      Filter year = 1982
+        FullScan (scan: the table's keys)
+ key | maker
+-----+---------
+ c36 | maker-0
+ c6  | maker-0
+(2 rows)
+rows visited: 60
+
+CREATE INDEX ON computers (year)
+indexed computers.year: 60 rows
+
+SELECT attributes FROM tables WHERE key = 'computers'
+plan:
+  From tables (table 0)
+    Project attributes
+      Get 'computers' (get: one lookup)
+ attributes
+----------------------------------
+ maker text, year integer indexed
+(1 row)
+rows visited: 1
+
+SELECT key, maker FROM computers WHERE year = 1982
+plan:
+  From computers (table 1)
+    Project key, maker
+      IndexScan year = 1982 (scan: the index on year, then a get per entry)
+ key | maker
+-----+---------
+ c36 | maker-0
+ c6  | maker-0
+(2 rows)
+rows visited: 4
+```]
+
+The first query reads all 60 rows to find two. After `CREATE INDEX` the same query reads 4: two
+entries, and a `get` for each row they name. The entries are kept under the table's own id, made
+negative so rows and entries never share a key: `(−1 − id, attribute, value, key)`, where the layer
+above used `(2 + i, value, key)` for its one table.
+
+The planner counts the entries a test would read: the range of the index for that value, counted in
+the keydir, as @ch-join counts a table, without reading a record. Each costs three: the entry, and a
+`get` counted as two. Against that it puts the table's rows, which a scan reads. A narrow range takes
+the index, and a wide one doesn't:
+
+#output(title: "$ sql DIR \"…\" --sorted", size: 6.8pt)[```
+SELECT key FROM computers WHERE year BETWEEN 1980 AND 1981
+plan:
+  From computers (table 1)
+    Project key
+      IndexScan year BETWEEN 1980 AND 1981 (scan: the index on year, then a get per entry)
+ key
+-----
+ c10
+ c40
+ c23
+ c53
+(4 rows)
+rows visited: 8
+
+SELECT key FROM computers WHERE year >= 1990
+plan:
+  From computers (table 1)
+    Project key
+      Filter year >= 1990
+        FullScan (scan: the table's keys)
+ …
+(20 rows)
+rows visited: 60
+```]
+
+Twenty rows would cost 60 through the index, no fewer than the scan, so it keeps the scan. An index
+needs a range of keys, so only a sorted store uses one, and only for `=`, `<`, `<=`, `>`, `>=` and
+`BETWEEN`: `<>` and `NOT BETWEEN` are two ranges, and nearly the whole table. In a hashed store the
+entries are kept but never read.
+
+Every write keeps every index in its batch, as the layer does. That leaves building one on a table
+other statements are writing. A write planned before the index exists doesn't know it has an entry
+to write, and a scan that writes the entries for the rows already there misses a row inserted after
+it. So `CREATE INDEX` takes three steps:
+
++ The catalog says the attribute is `indexing`. Every write from then on keeps its entries.
++ Every row already there gets its entry, a thousand rows a batch, each with a check of the version the
+  row was read at. A row that changed in between is read again.
++ The catalog says `indexed`, and the planner starts to use it.
+
+The first step is safe because every write now checks, in its batch, that its table's row in the
+catalog has the version it had when the statement was planned. If it changed, the statement fails
+that check and is planned again, this time with the index. The check costs a `get` and a check per
+statement, and no write conflicts with another over it, since none of them writes the catalog row. A
+test plans an insert before `CREATE INDEX` and writes it after: it fails, and run again it writes its
+entry. Without the check, the insert goes in with no entry.
+
+If `CREATE INDEX` stops between steps, the catalog still says `indexing`. Writes keep the entries,
+the planner leaves the index alone, and running `CREATE INDEX` again finishes it. The foreign keys of
+@ch-foreign-keys keep entries of the same form for their own checks, so an index on one is complete
+at once.
+
 == Inverted indices
 
 An _inverted index_ is the secondary index of a search engine, with many entries per record. Each
@@ -241,18 +352,20 @@ That's a secondary index: one more table, paid for on every write.
   [Each index costs a write per `put`, a read before each update, and a consistency story.],
   [An atomic batch with a version check keeps a record and its index entries consistent, through
    crashes and concurrent writers.],
+  [The catalog records an index, every write keeps it, and the planner reads it when the entries it
+   counts in the keydir cost less than a scan. It's built online, in three steps.],
   [An inverted index is a secondary index with an entry per word; queries intersect its postings.],
   [Measured: each index adds a write to every insert, and turns a scan into a read of the matches.],
 )
 
 #todo(
-  [The catalog recording each table's indices, and the planner choosing one by itself, instead of a
-   program calling it.],
+  [`DROP INDEX`; `DELETE` and `UPDATE` reading an index; the planner using a foreign key's entries
+   without `CREATE INDEX`.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 7
-// body: d89bb9329dd0
+// revision: 8
+// body: 1aa08db56912
 // activity: 2026-11-22 | r5 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r5 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r5 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

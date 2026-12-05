@@ -172,8 +172,15 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   indices in one sorted store, on composite keys (`key` module), and the costs are measured. The
   planner doesn't choose an index yet.
 - **Placement:** after D2, D3 and tables: an index is one more table, and it has to be maintained on
-  insert, update and delete. It's Chapter 8, after tables and the set operators; the catalog doesn't
-  record indices yet.
+  insert, update and delete. It's Chapter 8, after tables and the set operators.
+- **The catalog records indices** (2026-12-05): `CREATE INDEX ON t (a)` (and `a … INDEXED` in
+  `CREATE TABLE`) adds a word to the table's catalog text (`indexed`, or `indexing` while built).
+  Entries share the foreign-key layout `(−1 − id, attribute, value, key)`. Built online in three
+  steps (mark `indexing`; per-row version-checked entry pages; mark `indexed`), made safe by every
+  write checking its table's catalog row version and re-planning on `CatalogChanged`. The planner
+  uses a complete declared index in a sorted store for a literal `=`/range test when entries × 3
+  (counted in the keydir) < the table's rows, in single-table queries and below joins. Not yet:
+  `DROP INDEX`, DELETE/UPDATE through an index, FK entries used without `CREATE INDEX`.
 
 ### 6. × — Cartesian product, and ρ — rename
 

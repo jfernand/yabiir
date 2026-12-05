@@ -36,3 +36,88 @@ tombstone AND version: 11 files, in 27 steps
   recovery/hint.rs
   recovery/mod.rs
   writer.rs
+
+$ sql DIR "SELECT key, maker FROM computers WHERE year = 1982" --sorted
+plan:
+  From computers (table 1)
+    Project key, maker
+      Filter year = 1982
+        FullScan (scan: the table's keys)
+ key | maker
+-----+---------
+ c36 | maker-0
+ c6  | maker-0
+(2 rows)
+rows visited: 60
+
+$ sql DIR "CREATE INDEX ON computers (year)" --sorted
+indexed computers.year: 60 rows
+
+$ sql DIR "SELECT attributes FROM tables WHERE key = 'computers'" --sorted
+plan:
+  From tables (table 0)
+    Project attributes
+      Get 'computers' (get: one lookup)
+ attributes
+----------------------------------
+ maker text, year integer indexed
+(1 row)
+rows visited: 1
+
+$ sql DIR "SELECT key, maker FROM computers WHERE year = 1982" --sorted
+plan:
+  From computers (table 1)
+    Project key, maker
+      IndexScan year = 1982 (scan: the index on year, then a get per entry)
+ key | maker
+-----+---------
+ c36 | maker-0
+ c6  | maker-0
+(2 rows)
+rows visited: 4
+
+$ sql DIR "SELECT key FROM computers WHERE year BETWEEN 1980 AND 1981" --sorted
+plan:
+  From computers (table 1)
+    Project key
+      IndexScan year BETWEEN 1980 AND 1981 (scan: the index on year, then a get per entry)
+ key
+-----
+ c10
+ c40
+ c23
+ c53
+(4 rows)
+rows visited: 8
+
+$ sql DIR "SELECT key FROM computers WHERE year >= 1990" --sorted
+plan:
+  From computers (table 1)
+    Project key
+      Filter year >= 1990
+        FullScan (scan: the table's keys)
+ key
+-----
+ c12
+ c16
+ c17
+ c20
+ c21
+ c25
+ c29
+ c3
+ c33
+ c34
+ c38
+ c4
+ c42
+ c46
+ c47
+ c50
+ c51
+ c55
+ c59
+ c8
+(20 rows)
+rows visited: 60
+

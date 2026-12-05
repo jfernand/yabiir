@@ -295,6 +295,14 @@ pub enum Error {
         table: String,
         key: String,
     },
+    /// The table's row in the catalog changed after the statement read it:
+    /// an index, say, that its writes now have to keep. The statement is
+    /// planned again.
+    CatalogChanged(String),
+    /// `CREATE INDEX` on the key, which the keydir indexes already.
+    KeyIndexed(String),
+    /// `CREATE INDEX` on an attribute that has one.
+    IndexExists(String),
     /// `DROP TABLE` of a table another table's foreign key references.
     TableReferenced {
         table: String,
@@ -332,7 +340,7 @@ impl fmt::Display for Error {
             Error::UnknownTable(t) => write!(f, "no table named {t}"),
             Error::TableExists(t) => write!(f, "table {t} already exists"),
             Error::RepeatedAttribute(name) => write!(f, "there is already an attribute {name}"),
-            Error::ReadOnlyTable(t) => write!(f, "{t} is written only by CREATE TABLE and DROP TABLE"),
+            Error::ReadOnlyTable(t) => write!(f, "{t} is written only by CREATE TABLE, CREATE INDEX and DROP TABLE"),
             Error::NotUnionCompatible { left, right } => {
                 write!(
                     f,
@@ -388,6 +396,9 @@ impl fmt::Display for Error {
                 "{attribute} references {table}, which has no key {}",
                 Literal(key.as_bytes())
             ),
+            Error::CatalogChanged(t) => write!(f, "table {t} changed while the statement ran"),
+            Error::KeyIndexed(t) => write!(f, "the key of {t} is indexed by the keydir already"),
+            Error::IndexExists(a) => write!(f, "{a} has an index already"),
             Error::TableReferenced { table, by } => {
                 write!(f, "table {table} is still referenced by {by}")
             }
@@ -835,6 +846,69 @@ pub enum Plan {
     },
     /// The input's rows, each once.
     Distinct(Box<Plan>),
+    /// The rows whose field `attribute` passes `test`, found in the index
+    /// on it: a range of entries, then a `get` for each. Only in a sorted
+    /// store, and only for a table of a catalog.
+    IndexScan {
+        attribute: usize,
+        name: String,
+        test: Test,
+    },
+}
+
+/// The prefix of the index entries of table `id`. Rows are under `id`,
+/// which is never negative, so the two never share a key.
+pub(crate) fn index_id(id: i64) -> i64 {
+    -1 - id
+}
+
+/// The stored key of the index entry that says the row with key `key` of
+/// table `table` has `value` in attribute `attribute`. The entry has no
+/// value: its key is all it says.
+pub(crate) fn index_entry(table: i64, attribute: usize, value: &Datum, key: &str) -> Vec<u8> {
+    encode_key(&[
+        Datum::Integer(index_id(table)),
+        Datum::Integer(attribute as i64),
+        value.clone(),
+        Datum::Text(key.into()),
+    ])
+}
+
+/// The two ends of a range of stored keys.
+pub(crate) type KeyBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+/// The entries of the index on attribute `attribute` of table `table` whose
+/// value passes `test`, as a range of the store, if it is one.
+pub(crate) fn index_range(
+    table: i64,
+    attribute: usize,
+    test: &Test,
+) -> Option<KeyBounds> {
+    let at = |value: Option<&Datum>| {
+        let mut parts = vec![
+            Datum::Integer(index_id(table)),
+            Datum::Integer(attribute as i64),
+        ];
+        parts.extend(value.cloned());
+        encode_key(&parts)
+    };
+    // Every entry with a value starts with the value's encoding, and goes
+    // on with a text tag, below 0xff.
+    let past = |value: &Datum| {
+        let mut end = at(Some(value));
+        end.push(0xff);
+        end
+    };
+    let (_, all) = prefix_range(&at(None));
+    Some(match test {
+        Test::Equals(v) => prefix_range(&at(Some(v))),
+        Test::Between(low, high) => (Bound::Included(at(Some(low))), Bound::Excluded(past(high))),
+        Test::Compare(Cmp::Less, high) => (Bound::Included(at(None)), Bound::Excluded(at(Some(high)))),
+        Test::Compare(Cmp::LessEq, high) => (Bound::Included(at(None)), Bound::Excluded(past(high))),
+        Test::Compare(Cmp::Greater, low) => (Bound::Included(past(low)), all),
+        Test::Compare(Cmp::GreaterEq, low) => (Bound::Included(at(Some(low))), all),
+        Test::Compare(Cmp::NotEquals, _) | Test::NotBetween(..) => return None,
+    })
 }
 
 /// Decide how to answer `select`, checking its names and literals against
@@ -1104,13 +1178,60 @@ fn run(
                 }
             })
         }
+        Plan::IndexScan {
+            attribute, test, ..
+        } => {
+            let (Some(id), Some((low, high))) = (
+                extent.table,
+                extent
+                    .table
+                    .and_then(|id| index_range(id, *attribute, test)),
+            ) else {
+                unreachable!("an index scan is planned for a table of a catalog, on a range");
+            };
+            let entries = extent
+                .store
+                .scan(
+                    low.as_ref()
+                        .map(Vec::as_slice),
+                    high.as_ref()
+                        .map(Vec::as_slice),
+                )?;
+            for (entry, _) in entries {
+                *visited += 1;
+                let parts = decode_key(&entry).map_err(|why| Error::BadRecord {
+                    key: String::from_utf8_lossy(&entry).into_owned(),
+                    why,
+                })?;
+                let Some(Datum::Text(key)) = parts.last() else {
+                    return Err(Error::BadRecord {
+                        key: String::from_utf8_lossy(&entry).into_owned(),
+                        why: format!("not an index entry of table {id}"),
+                    });
+                };
+                let stored = extent.key(key);
+                if let Some(value) = extent
+                    .store
+                    .get(&stored)?
+                {
+                    *visited += 1;
+                    // The row's value is tested again: an entry and its
+                    // row change in one batch, but the row is read after.
+                    let row = extent.row(schema, &stored, &value)?;
+                    if test.holds_for(&row[*attribute]) {
+                        emit(row);
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 }
 
 impl Plan {
     fn columns(&self, schema: &Schema) -> Vec<String> {
         match self {
-            Plan::FullScan | Plan::Get(_) | Plan::RangeScan(..) => schema
+            Plan::FullScan | Plan::Get(_) | Plan::RangeScan(..) | Plan::IndexScan { .. } => schema
                 .names()
                 .iter()
                 .map(|n| n.to_string())
@@ -1125,6 +1246,9 @@ impl Plan {
     fn still_selects(&self, row: &[Datum]) -> bool {
         match self {
             Plan::FullScan | Plan::Get(_) | Plan::RangeScan(..) => true,
+            Plan::IndexScan {
+                attribute, test, ..
+            } => test.holds_for(&row[*attribute]),
             Plan::Filter {
                 index, test, input, ..
             } => test.holds_for(&row[*index]) && input.still_selects(row),
@@ -1165,6 +1289,11 @@ impl Plan {
                 writeln!(f, "{indent}Project {}", names.join(", "))?;
                 input.explain(f, depth + 1, full_scan)
             }
+            Plan::IndexScan { name, test, .. } => writeln!(
+                f,
+                "{indent}IndexScan {name} {} (scan: the index on {name}, then a get per entry)",
+                test.sql()
+            ),
             Plan::Distinct(input) => {
                 writeln!(f, "{indent}Distinct")?;
                 input.explain(f, depth + 1, full_scan)
@@ -1289,6 +1418,9 @@ pub struct Held {
     gone: std::collections::BTreeSet<Vec<u8>>,
     /// The stored keys of the rows a cascade deletes.
     cascaded: std::collections::BTreeSet<Vec<u8>>,
+    /// The catalog row of each table the batch writes, and the version the
+    /// statement planned with: the batch checks it's unchanged.
+    catalogs: std::collections::BTreeMap<Vec<u8>, u64>,
 }
 
 impl Default for Held {
@@ -1305,7 +1437,20 @@ impl Held {
             writes: Vec::new(),
             gone: Default::default(),
             cascaded: Default::default(),
+            catalogs: Default::default(),
         }
+    }
+
+    /// Whether the batch checks the catalog row stored at `stored` already.
+    pub fn has_catalog(&self, stored: &[u8]) -> bool {
+        self.catalogs
+            .contains_key(stored)
+    }
+
+    /// Check that the catalog row stored at `stored` still has `version`.
+    pub fn catalog(&mut self, stored: Vec<u8>, version: u64) {
+        self.catalogs
+            .insert(stored, version);
     }
 
     /// Record that the batch deletes the row stored at `stored`. False if
@@ -1363,7 +1508,14 @@ impl Held {
     /// the batch's own write of a row would fail. A row that `batch` writes
     /// is checked by it already, and a touch would put back its old value.
     pub fn ops(&self, store: &Engine, batch: &[Op]) -> Result<Vec<Op>, Error> {
-        let mut ops = Vec::new();
+        let mut ops: Vec<Op> = self
+            .catalogs
+            .iter()
+            .map(|(key, version)| Op::Check {
+                key: key.clone(),
+                cond: Cond::Version(*version),
+            })
+            .collect();
         for (stored, (attribute, table, key)) in &self.rows {
             if batch
                 .iter()

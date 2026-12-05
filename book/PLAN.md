@@ -161,6 +161,10 @@ Not an operator, but π and σ need it to mean anything beyond one value.
   uses `year = 1982`, written before `<` existed.
   Later (2026-12-05): `INSERT INTO t (attributes) query`, a `Reorder` node in the plan; the list has to
   name every attribute, the key too, since there's no NULL or default.
+  Later (2026-12-05): the batch also checks every row the query read (noted in `Extent` with its
+  value, including rows a test dropped): re-read with its version, a changed value re-runs the query,
+  otherwise `Version` (or `Absent` for an empty `get`) goes first in the batch. Phantoms in scanned
+  ranges aren't caught, and an empty answer writes nothing and checks nothing.
 
 ### 10. Secondary indices
 

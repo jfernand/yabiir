@@ -817,6 +817,9 @@ pub struct Database<'a> {
     /// Whether a row that goes is checked against the index of each
     /// foreign key that could name it, or against every row.
     use_index: bool,
+    /// Where the rows read are noted, while an `INSERT … SELECT` runs its
+    /// query.
+    reads: Option<std::sync::Arc<std::sync::Mutex<Vec<table::Read>>>>,
 }
 
 /// How a product with an equality between its two tables is computed.
@@ -995,6 +998,7 @@ impl<'a> Database<'a> {
             join: None,
             hold: Hold::Touch,
             use_index: true,
+            reads: None,
         };
         let tables = catalog_table();
         let counter = db.counter_key();
@@ -1649,8 +1653,13 @@ impl<'a> Database<'a> {
         self.table(name)
     }
 
-    fn extent(&self, table: &Table) -> Extent<'a> {
-        Extent::table(self.store, table.id)
+    fn extent(&self, table: &Table) -> Extent<'_> {
+        Extent {
+            reads: self
+                .reads
+                .as_deref(),
+            ..Extent::table(self.store, table.id)
+        }
     }
 
     /// The same tables, with every join computed by `method`.
@@ -3531,55 +3540,123 @@ impl<'a> Database<'a> {
     /// Run the query, then write its whole answer as one batch: a check that
     /// each key is absent, and its row. Either every row goes in or none
     /// does. The answer is complete before the first write, so a query that
-    /// reads the table it inserts into sees none of its own rows.
+    /// reads the table it inserts into sees none of its own rows. The batch
+    /// also checks every row the query read, changed or not, against the
+    /// version it has, and that a `get` that found nothing still would: a
+    /// writer that changes one before the batch goes in makes the statement
+    /// run its query again. A row that wasn't there to read, but would have
+    /// matched, isn't caught.
     pub fn insert_rows(&self, table: &Table, plan: &QueryPlan) -> Result<usize, Error> {
-        let found = self.execute(plan)?;
+        self.insert_rows_with(table, plan, &|| {})
+    }
+
+    /// `insert_rows`, with `between` run just before the batch is written,
+    /// where another writer could come in.
+    fn insert_rows_with(
+        &self,
+        table: &Table,
+        plan: &QueryPlan,
+        between: &dyn Fn(),
+    ) -> Result<usize, Error> {
+        let noted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reading = Database {
+            store: self.store,
+            join: self.join,
+            hold: self.hold,
+            use_index: self.use_index,
+            reads: Some(noted.clone()),
+        };
         let extent = self.extent(table);
         let guard = self.guard(table)?;
-        let mut keys: Vec<String> = Vec::new();
-        let mut batch = Vec::new();
-        for row in &found.rows {
-            let (key, value) = table::encode_values(row, &table.schema)?;
-            let stored = extent.key(&key);
-            batch.push(Op::Check {
-                key: stored.clone(),
-                cond: Cond::Absent,
-            });
-            batch.push(Op::Put { key: stored, value });
-            keys.push(key);
-        }
-        let mut sorted: Vec<&String> = keys
-            .iter()
-            .collect();
-        sorted.sort();
-        if let Some(pair) = sorted
-            .windows(2)
-            .find(|w| w[0] == w[1])
-        {
-            return Err(Error::DuplicateKey(pair[0].clone()));
-        }
-        if batch.is_empty() {
-            return Ok(0);
-        }
-        let rows = batch.len();
         for attempt in 0..WRITE_ATTEMPTS {
+            noted
+                .lock()
+                .expect("no reader panics holding it")
+                .clear();
+            let found = reading.execute(plan)?;
+            let mut keys: Vec<String> = Vec::new();
+            let mut rows = Vec::new();
+            for row in &found.rows {
+                let (key, value) = table::encode_values(row, &table.schema)?;
+                let stored = extent.key(&key);
+                rows.push(Op::Check {
+                    key: stored.clone(),
+                    cond: Cond::Absent,
+                });
+                rows.push(Op::Put { key: stored, value });
+                keys.push(key);
+            }
+            let mut sorted: Vec<&String> = keys
+                .iter()
+                .collect();
+            sorted.sort();
+            if let Some(pair) = sorted
+                .windows(2)
+                .find(|w| w[0] == w[1])
+            {
+                return Err(Error::DuplicateKey(pair[0].clone()));
+            }
+            if rows.is_empty() {
+                return Ok(0);
+            }
+            // The rows read, each once, as first read. One that has changed
+            // since means the answer is stale already.
+            let read: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> = noted
+                .lock()
+                .expect("no reader panics holding it")
+                .drain(..)
+                .rev()
+                .collect();
+            let mut checks = Vec::new();
+            let mut stale = false;
+            for (stored, value) in read {
+                let now = self
+                    .store
+                    .get_versioned(&stored)?;
+                match (value, now) {
+                    (Some(value), Some(now)) if now.value == value => checks.push(Op::Check {
+                        key: stored,
+                        cond: Cond::Version(now.version),
+                    }),
+                    (None, None) => checks.push(Op::Check {
+                        key: stored,
+                        cond: Cond::Absent,
+                    }),
+                    _ => {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
+            if stale {
+                back_off(attempt);
+                continue;
+            }
             let mut held = guard.held();
             for row in &found.rows {
                 guard.row(None, Some(row), &mut held)?;
             }
-            batch.truncate(rows);
-            let held = held.ops(self.store, &batch)?;
+            let held = held.ops(self.store, &rows)?;
+            // The checks of what was read go first, so none of them sees
+            // the batch's own writes.
+            let (read, written) = (checks.len(), rows.len());
+            let mut batch = checks;
+            batch.extend(rows);
             batch.extend(held);
+            between();
             match self
                 .store
-                .write_batch(batch.clone())
+                .write_batch(batch)
                 .wait()
             {
                 Ok(_) => return Ok(keys.len()),
-                Err(yabiir::Error::ConditionFailed { index }) if index < rows => {
-                    return Err(Error::DuplicateKey(keys[index / 2].clone()));
+                Err(yabiir::Error::ConditionFailed { index })
+                    if (read..read + written).contains(&index) =>
+                {
+                    return Err(Error::DuplicateKey(keys[(index - read) / 2].clone()));
                 }
-                // A row a foreign key names changed: read it again.
+                // A row read, or a row a foreign key names, changed: run
+                // the query again.
                 Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
                 Err(e) => return Err(e.into()),
             }
@@ -6875,6 +6952,84 @@ mod tests {
             .collect();
         rows.sort();
         (entries, rows)
+    }
+
+    #[test]
+    fn insert_select_checks_the_rows_its_query_read() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            for text in [
+                "CREATE TABLE computers (maker TEXT, year INTEGER)",
+                "CREATE TABLE classics (maker TEXT, year INTEGER)",
+                "INSERT INTO computers VALUES ('c64', 'commodore', 1982)",
+                "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)",
+                "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+            ] {
+                run(&db, text).unwrap();
+            }
+            // Insert with `write` run once, between the query and the batch;
+            // then what classics has, and empty it.
+            let copy = |insert: &str, write: &str| -> Vec<String> {
+                let Statement::InsertSelect(i) = parse(insert).unwrap() else {
+                    unreachable!()
+                };
+                let (table, plan) = db.plan_insert(&i).unwrap();
+                let once = std::cell::Cell::new(true);
+                db.insert_rows_with(&table, &plan, &|| {
+                    if once.replace(false) {
+                        run(&db, write).unwrap();
+                    }
+                })
+                .unwrap();
+                let found = rows(&db, "SELECT key, year FROM classics");
+                for row in &found {
+                    let key = row.split('|').next().unwrap();
+                    run(&db, &format!("DELETE FROM classics WHERE key = '{key}'")).unwrap();
+                }
+                found
+            };
+            let all = "INSERT INTO classics SELECT * FROM computers WHERE year = 1982";
+            // A row read changes: the query runs again.
+            assert_eq!(
+                copy(all, "UPDATE computers SET year = 1983 WHERE key = 'c64'"),
+                ["zx-spectrum|1982"]
+            );
+            // A row read that didn't match comes to.
+            assert_eq!(
+                copy(all, "UPDATE computers SET year = 1982 WHERE key = 'apple-ii'"),
+                ["apple-ii|1982", "zx-spectrum|1982"]
+            );
+            // A row read goes.
+            assert_eq!(
+                copy(all, "DELETE FROM computers WHERE key = 'zx-spectrum'"),
+                ["apple-ii|1982"]
+            );
+            // An answer with no rows writes nothing: it's done when the query
+            // ran, whatever comes after.
+            assert_eq!(
+                copy(
+                    "INSERT INTO classics SELECT * FROM computers WHERE year = 1990",
+                    "UPDATE computers SET year = 1990 WHERE key = 'c64'"
+                ),
+                Vec::<String>::new()
+            );
+            // A get that found nothing would find something now.
+            assert_eq!(
+                copy(
+                    "INSERT INTO classics SELECT * FROM computers WHERE key = 'bbc-micro' \
+                     UNION SELECT * FROM computers WHERE key = 'apple-ii'",
+                    "INSERT INTO computers VALUES ('bbc-micro', 'acorn', 1981)"
+                ),
+                ["apple-ii|1982", "bbc-micro|1981"]
+            );
+            // A row that wasn't there to read isn't caught.
+            assert_eq!(
+                copy(all, "INSERT INTO computers VALUES ('ti-99', 'ti', 1982)"),
+                ["apple-ii|1982"]
+            );
+        }
     }
 
     #[test]

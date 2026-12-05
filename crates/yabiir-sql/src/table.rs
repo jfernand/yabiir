@@ -1000,12 +1000,23 @@ pub struct Rows {
 pub struct Extent<'a> {
     pub store: &'a Engine,
     pub table: Option<i64>,
+    /// Where to note each row read, by its stored key, with the value read,
+    /// or `None` for a `get` that found nothing.
+    pub reads: Option<&'a std::sync::Mutex<Vec<Read>>>,
 }
+
+/// A row a plan read: its stored key, and its value, or `None` if a `get`
+/// found nothing there.
+pub type Read = (Vec<u8>, Option<Vec<u8>>);
 
 impl<'a> Extent<'a> {
     /// The whole store, one row per key.
     pub fn whole(store: &'a Engine) -> Self {
-        Extent { store, table: None }
+        Extent {
+            store,
+            table: None,
+            reads: None,
+        }
     }
 
     /// The rows of table `id`.
@@ -1013,6 +1024,17 @@ impl<'a> Extent<'a> {
         Extent {
             store,
             table: Some(id),
+            reads: None,
+        }
+    }
+
+    /// Note that the row stored at `key` was read, with `value`.
+    fn note(&self, key: &[u8], value: Option<&[u8]>) {
+        if let Some(reads) = self.reads {
+            reads
+                .lock()
+                .expect("no reader panics holding it")
+                .push((key.to_vec(), value.map(<[u8]>::to_vec)));
         }
     }
 
@@ -1078,6 +1100,7 @@ impl<'a> Extent<'a> {
                 )?;
             for (key, value) in range {
                 *visited += 1;
+                self.note(&key, Some(&value));
                 emit(self.row(schema, &key, &value)?);
             }
             return Ok(());
@@ -1091,6 +1114,7 @@ impl<'a> Extent<'a> {
                         .as_ref()
                         .is_none_or(|p| key.starts_with(p));
                     if failed.is_none() && ours {
+                        self.note(key, Some(value));
                         match self.row(schema, key, value) {
                             Ok(row) => emit(row),
                             Err(e) => failed = Some(e),
@@ -1133,10 +1157,11 @@ fn run(
         Plan::FullScan => extent.each(schema, visited, emit),
         Plan::Get(key) => {
             let key = extent.key(key);
-            if let Some(value) = extent
+            let found = extent
                 .store
-                .get(&key)?
-            {
+                .get(&key)?;
+            extent.note(&key, found.as_deref());
+            if let Some(value) = found {
                 *visited += 1;
                 emit(extent.row(schema, &key, &value)?);
             }
@@ -1151,6 +1176,7 @@ fn run(
                 )?;
             for (key, value) in range {
                 *visited += 1;
+                extent.note(&key, Some(&value));
                 emit(extent.row(schema, &key, &value)?);
             }
             Ok(())
@@ -1215,6 +1241,7 @@ fn run(
                     .get(&stored)?
                 {
                     *visited += 1;
+                    extent.note(&stored, Some(&value));
                     // The row's value is tested again: an entry and its
                     // row change in one batch, but the row is read after.
                     let row = extent.row(schema, &stored, &value)?;

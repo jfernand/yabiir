@@ -177,12 +177,34 @@ As one statement, every cut leaves no rows except the cut at the very end. The b
 844 bytes against 1,300: one 24-byte record header instead of twenty, and checks aren't written to
 the log.
 
-That's `INSERT … SELECT`: the query's answer, inserted as one relation.
+== Checking what was read
 
-#warn[The batch checks the keys it writes, not the rows it read. Another writer can change or delete a
-row of `computers` after the query reads it, and the copy still goes in, with the old row. A check of
-each source row's version would catch that change. It wouldn't catch a new row that the query would
-have matched, because there was no version to check.]
+The batch so far checks the keys it writes, not the rows the query read. Another writer could change
+or delete a row of `computers` after the query read it, and the copy would still go in, with the old
+row. So the batch checks those rows too.
+
+While the query runs, every row its leaves read is noted with the value read, whether it passed the
+query's tests or not, since a change can make a row pass. Before the batch, each is read again with its
+version. One whose value has changed already means the answer is stale, and the query runs again.
+Otherwise the batch checks each version, and that each key a `get` found empty is still empty. Those
+checks go first in the batch, ahead of the rows it writes, so none of them sees the batch's own writes.
+A writer that changes one of those rows in between fails the batch, and the statement runs its query
+again.
+
+A test changes a row just before the batch goes in. `c64` moves to 1983, the batch fails, and the copy
+that runs again leaves `c64` out. Without the checks, the old `c64` goes into `classics` as a 1982
+computer. A row read that didn't pass and is changed to pass, and a row read that's deleted, are caught
+the same way.
+
+Two cases still get through. A row that wasn't there to read, a 1982 computer inserted while the copy
+runs, has no version to check: catching it takes a check on the range itself, the _phantom_ problem,
+and a key-value store's checks are on keys. And an answer with no rows writes nothing, so there is
+nothing to check; that statement is done as of when its query ran.
+
+The checks add nothing to the log, since checks aren't written there. They do add one check per row
+read, so a copy out of a large table checks every row of it.
+
+That's `INSERT … SELECT`: the query's answer, inserted as one relation.
 
 #takeaways(
   [`INSERT INTO t query` inserts a relation, and a one-row `VALUES` is the case with one tuple.],
@@ -190,6 +212,8 @@ have matched, because there was no version to check.]
    see its own rows.],
   [The rows go in as one batch, with an absence check per key: a duplicate refuses all of them, and
    a crash leaves all of them or none.],
+  [The batch also checks every row the query read, so a writer that changes one makes the query run
+   again. A new row it would have matched isn't caught.],
   [The query's attributes match the table's by position and domain, not by name, unless the statement
    lists the attributes it fills. Without `NULL`, the list names all of them.],
   [Measured: copying 20 rows row by row, 1,235 of 1,301 crash points leave a partial copy. As one
@@ -198,6 +222,4 @@ have matched, because there was no version to check.]
 
 #todo(
   [Cite where Date defines `INSERT` as relational assignment (chapter and page).],
-  [Checking the rows the query read, so a concurrent writer can't change them before the copy goes
-   in.],
 )

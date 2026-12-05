@@ -91,18 +91,16 @@ plan:
       Filter NOT EXISTS (subquery 1)
         From computers AS c (table 1)
           FullScan (scan: the table's keys)
-        Subquery 1 (run once for each value of c.maker, to its end)
-          Filter NOT EXISTS (subquery 1)
-            From wanted AS w (table 2)
-              FullScan (scan: the table's keys)
-            Subquery 1 (hash anti-join on d.maker, d.year = c.maker, w.year: run once)
-              From computers AS d (table 1)
-                FullScan (scan: the table's keys)
+        Subquery 1 (division: every w.year among the d.year of each d.maker = c.maker, run once)
+          From wanted AS w (table 2)
+            FullScan (scan: the table's keys)
+          From computers AS d (table 1)
+            FullScan (scan: the table's keys)
  c.maker
 -----------
  commodore
 (1 row)
-rows visited: 30
+rows visited: 24
 
 $ sql DIR "SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.maker = c.maker AND c.year = 1979)" --sorted
 plan:
@@ -124,14 +122,14 @@ $ semi-cost DIR
 SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE NOT EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))
 SELECT c.key FROM computers c WHERE EXISTS (SELECT * FROM consoles k WHERE k.key = c.key)
   rows query     how         answer       read        ms
-   366 division  per row         66     269010     246.9
-   366 division  planner         66        932       1.1
-   366 by key    per row         36      13542      12.7
+   366 division  per row         66     269010     229.7
+   366 division  planner         66        734       0.7
+   366 by key    per row         36      13542      12.2
    366 by key    lookup          36        402       0.5
-   366 by key    planner         36        402       0.4
-  3666 division  planner        666       9332      11.4
-  3666 by key    lookup         366       4032       4.5
-  3666 by key    planner        366       4032       3.2
- 36666 division  planner       6666      93332     178.2
- 36666 by key    lookup        3666      40332      74.1
- 36666 by key    planner       3666      40332      50.3
+   366 by key    planner         36        402       0.3
+  3666 division  planner        666       7334       7.7
+  3666 by key    lookup         366       4032       4.3
+  3666 by key    planner        366       4032       3.0
+ 36666 division  planner       6666      73334      77.2
+ 36666 by key    lookup        3666      40332      44.9
+ 36666 by key    planner       3666      40332      31.6

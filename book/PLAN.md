@@ -272,6 +272,11 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   answer is remembered for the statement. A test that names only the row around a subquery moves out
   of it. key = key in a sorted store is a merge semi-join (Chapter 11's rule). Division by double
   `NOT EXISTS` now reads 932 records at 366 rows.
+  Later (2026-12-05): the grouped correlated subquery, for division. A subquery whose only test
+  (besides its own) is a `NOT EXISTS` run as a hash anti-join tied to its rows and to the row around
+  is planned as `Semi::Divide`: the subquery's values into a set, the inner's values grouped by the
+  outer attributes, both once; a row passes when its group has every value (or the set is empty).
+  734 records at 366 rows. Only that shape; other correlated subqueries still run once per value.
 
 ### 9. The relational calculus
 

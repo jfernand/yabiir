@@ -2163,6 +2163,17 @@ impl<'a> Database<'a> {
             }
             kept.push(filter);
         }
+        if let Some((others, semi)) = self.division(width, &own, &rest) {
+            plan.filters = others;
+            plan.project = None;
+            plan.distinct = false;
+            return Filter::Exists {
+                negated,
+                plan: Box::new(plan),
+                semi,
+                guard,
+            };
+        }
         let semi = if correlated {
             plan.filters = kept;
             Semi::Nested {
@@ -2202,6 +2213,72 @@ impl<'a> Database<'a> {
             semi,
             guard,
         }
+    }
+
+    /// Whether a subquery of `width` attributes, with no equalities `own`
+    /// of its own with the row around it, and the tests `rest`, is a
+    /// division: its tests are the subquery's own, and one `NOT EXISTS` run
+    /// as a hash anti-join that names the row around it. Then its other
+    /// tests, and how it runs.
+    fn division(&self, width: usize, own: &[usize], rest: &[Filter]) -> Option<(Vec<Filter>, Semi)> {
+        if !own.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        let mut others = Vec::new();
+        for filter in rest {
+            match filter {
+                Filter::Exists {
+                    negated: true,
+                    plan: inner,
+                    semi: Semi::Hash { own, probe },
+                    guard,
+                } if found.is_none()
+                    && guard.is_empty()
+                    && inner
+                        .uses()
+                        .is_empty()
+                    && probe
+                        .iter()
+                        .any(|&i| i >= width) =>
+                {
+                    found = Some((inner, own, probe));
+                }
+                f if !f.has_subquery()
+                    && f.uses()
+                        .iter()
+                        .all(|&u| u < width) =>
+                {
+                    others.push(f.clone());
+                }
+                _ => return None,
+            }
+        }
+        let (inner, own, probe) = found?;
+        let (mut a_own, mut a_probe, mut b_own, mut b_sub) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (&o, &p) in own
+            .iter()
+            .zip(probe)
+        {
+            if p >= width {
+                a_own.push(o);
+                a_probe.push(p - width);
+            } else {
+                b_own.push(o);
+                b_sub.push(p);
+            }
+        }
+        Some((
+            others,
+            Semi::Divide {
+                inner: inner.clone(),
+                a_own,
+                a_probe,
+                b_own,
+                b_sub,
+            },
+        ))
     }
 
     fn side(&self, node: Node) -> Side {
@@ -2681,6 +2758,68 @@ impl<'a> Database<'a> {
                             .rows
                             .iter()
                             .any(|row| passes(&plan.filters, row))
+                    }
+                    Semi::Divide {
+                        inner,
+                        a_own,
+                        a_probe,
+                        b_own,
+                        b_sub,
+                    } => {
+                        let id = &**plan as *const ProductPlan as usize;
+                        let known = memo
+                            .divisions
+                            .borrow()
+                            .get(&id)
+                            .cloned();
+                        let division = match known {
+                            Some(division) => division,
+                            None => {
+                                let wanted = self.run_product_in(plan, &[], memo)?;
+                                let had = self.run_product_in(inner, &[], memo)?;
+                                *visited += wanted.visited + had.visited;
+                                let pick = |row: &[Datum], at: &[usize]| -> Vec<Datum> {
+                                    at.iter()
+                                        .map(|&i| row[i].clone())
+                                        .collect()
+                                };
+                                let wanted: std::collections::HashSet<Vec<Datum>> = wanted
+                                    .rows
+                                    .iter()
+                                    .map(|row| pick(row, b_sub))
+                                    .collect();
+                                let mut groups: std::collections::HashMap<
+                                    Vec<Datum>,
+                                    std::collections::HashSet<Vec<Datum>>,
+                                > = std::collections::HashMap::new();
+                                for row in &had.rows {
+                                    let b = pick(row, b_own);
+                                    if wanted.contains(&b) {
+                                        groups
+                                            .entry(pick(row, a_own))
+                                            .or_default()
+                                            .insert(b);
+                                    }
+                                }
+                                let every = groups
+                                    .into_iter()
+                                    .filter(|(_, bs)| bs.len() == wanted.len())
+                                    .map(|(a, _)| a)
+                                    .collect();
+                                let division = std::rc::Rc::new((wanted.is_empty(), every));
+                                memo.divisions
+                                    .borrow_mut()
+                                    .insert(id, division.clone());
+                                division
+                            }
+                        };
+                        let (none_wanted, every) = &*division;
+                        let a: Vec<Datum> = a_probe
+                            .iter()
+                            .map(|&i| env[i].clone())
+                            .collect();
+                        // A match is a wanted value this row lacks.
+                        !(*none_wanted || every.contains(&a))
                     }
                     Semi::Hash { own, probe } => {
                         let set = self.hash_set(plan, own, memo, visited)?;
@@ -3528,6 +3667,9 @@ impl Filter {
                 if let Semi::Hash { probe, .. } = semi {
                     uses.extend(probe);
                 }
+                if let Semi::Divide { a_probe, .. } = semi {
+                    uses.extend(a_probe);
+                }
                 if let Semi::Merge = semi {
                     uses.insert(0);
                 }
@@ -3561,6 +3703,21 @@ enum Semi {
     /// rows around it, which come in order of their key too. The equality is
     /// key = key.
     Merge,
+    /// The subquery's only test is a `NOT EXISTS` of `inner`, whose
+    /// equalities tie it to the subquery's rows and to the row around: a
+    /// division. A row has a match when some row of the subquery has none
+    /// in `inner`. Both run once: for each value `a` of `inner`'s
+    /// attributes `a_own`, the values of its attributes `b_own`; and the
+    /// values of the subquery's attributes `b_sub`. A row, whose attributes
+    /// `a_probe` are `a`, has no match when every subquery value is among
+    /// those of `a`.
+    Divide {
+        inner: Box<ProductPlan>,
+        a_own: Vec<usize>,
+        a_probe: Vec<usize>,
+        b_own: Vec<usize>,
+        b_sub: Vec<usize>,
+    },
 }
 
 /// What the `EXISTS` subqueries have computed so far, by plan, so each is
@@ -3572,7 +3729,12 @@ struct Memo {
         std::collections::HashMap<usize, std::rc::Rc<std::collections::HashSet<Vec<Datum>>>>,
     >,
     answers: std::cell::RefCell<std::collections::HashMap<(usize, Vec<Datum>), bool>>,
+    divisions: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Division>>>,
 }
+
+/// What a division computed: whether its subquery has no rows, and the
+/// values that have every one of its rows.
+type Division = (bool, std::collections::HashSet<Vec<Datum>>);
 
 /// σ and π over the product of several tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4051,6 +4213,27 @@ impl ProductPlan {
                         depth + 1,
                         format!("Get {} (get: one lookup per row)", self.name(*probe)),
                     )?;
+                }
+                Semi::Divide {
+                    inner,
+                    a_own,
+                    a_probe,
+                    b_own,
+                    b_sub,
+                } => {
+                    line(
+                        f,
+                        depth,
+                        format!(
+                            "Subquery {n} (division: every {} among the {} of each {} = {}, run once{only})",
+                            plan.names(b_sub),
+                            inner.names(b_own),
+                            inner.names(a_own),
+                            self.names(a_probe)
+                        ),
+                    )?;
+                    plan.explain(f, depth + 1)?;
+                    inner.explain(f, depth + 1)?;
                 }
                 Semi::Hash { own, .. } if own.is_empty() => {
                     line(
@@ -5346,6 +5529,27 @@ mod tests {
                     "{order:?} {sold:?} {wanted:?}"
                 );
                 assert_eq!(rows(&db, ALGEBRA), expected, "{order:?} {sold:?} {wanted:?}");
+                // Variants of the division, against each subquery run per row.
+                let per_row = Database::open(&store)
+                    .unwrap()
+                    .with_join(JoinMethod::Product);
+                for text in [
+                    "SELECT DISTINCT c.maker FROM computers c WHERE EXISTS \
+                     (SELECT * FROM wanted w WHERE NOT EXISTS \
+                     (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))",
+                    "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS \
+                     (SELECT w.year FROM wanted w WHERE w.year > 1980 AND NOT EXISTS \
+                     (SELECT * FROM computers d WHERE d.year = w.year AND d.key <> 'k0' AND d.maker = c.maker))",
+                    "SELECT c.key FROM computers c WHERE c.year < 1983 AND NOT EXISTS \
+                     (SELECT * FROM wanted w WHERE NOT EXISTS \
+                     (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))",
+                ] {
+                    let Statement::Query(q) = parse(text).unwrap() else {
+                        unreachable!()
+                    };
+                    assert!(db.plan(&q).unwrap().to_string().contains("division:"), "{text}");
+                    assert_eq!(rows(&db, text), rows(&per_row, text), "{order:?} {text}");
+                }
             }
         }
     }
@@ -5530,11 +5734,20 @@ mod tests {
                      (SELECT * FROM consoles k WHERE k.maker = c.maker)",
                     "hash semi-join",
                 ),
-                // Division: the middle subquery's own subquery names c.maker.
+                // Division: the middle subquery's only test is a hash
+                // anti-join that names c.maker and w.year.
                 (
                     "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS \
                      (SELECT * FROM wanted w WHERE NOT EXISTS \
                      (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))",
+                    "division: every w.year among the d.year of each d.maker = c.maker, run once",
+                ),
+                // Not a division: the inner test is no equality, so the
+                // middle runs once for each maker.
+                (
+                    "SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS \
+                     (SELECT * FROM wanted w WHERE NOT EXISTS \
+                     (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year > w.year))",
                     "run once for each value of c.maker",
                 ),
                 // Not correlated at all: one run, then the same answer.

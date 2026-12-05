@@ -132,8 +132,17 @@ inner `NOT EXISTS`, and that one names `c.maker`, so the middle's answer depends
 around it. The planner finds that out by looking through the subquery for every attribute of the
 rows around it that it names, at any depth.
 
-So it can't run the middle once. It can run it once per `c.maker`: two computers by the same maker
-get the same answer, and the plan remembers it:
+So it can't run the middle once as it stands. What it can do with what's above is run it once per
+`c.maker`: two computers by the same maker get the same answer, and the plan remembers it. That reads
+30 records.
+
+Taken together, though, the two subqueries ask one question: is any wanted year missing from the years
+of the computer's maker? That's division, and the shape gives it away. The middle subquery's only test
+is a `NOT EXISTS` run as a hash anti-join, and that anti-join's equalities tie it to the middle's rows,
+`d.year = w.year`, and to the row around, `d.maker = c.maker`. Then the planner runs both once,
+grouped. The wanted years go in a set. The computers are grouped by maker, each maker with the set of
+its years that are wanted, and a maker whose set is as big as the wanted one has them all. Each
+computer around looks its maker up there:
 
 #output(title: "$ sql DIR \"SELECT DISTINCT c.maker FROM computers c WHERE NOT EXISTS (SELECT * FROM wanted w WHERE NOT EXISTS (SELECT * FROM computers d WHERE d.maker = c.maker AND d.year = w.year))\" --sorted", size: 6.2pt)[```
 plan:
@@ -142,23 +151,27 @@ plan:
       Filter NOT EXISTS (subquery 1)
         From computers AS c (table 1)
           FullScan (scan: the table's keys)
-        Subquery 1 (run once for each value of c.maker, to its end)
-          Filter NOT EXISTS (subquery 1)
-            From wanted AS w (table 2)
-              FullScan (scan: the table's keys)
-            Subquery 1 (hash anti-join on d.maker, d.year = c.maker, w.year: run once)
-              From computers AS d (table 1)
-                FullScan (scan: the table's keys)
+        Subquery 1 (division: every w.year among the d.year of each d.maker = c.maker, run once)
+          From wanted AS w (table 2)
+            FullScan (scan: the table's keys)
+          From computers AS d (table 1)
+            FullScan (scan: the table's keys)
  c.maker
 -----------
  commodore
 (1 row)
-rows visited: 30
+rows visited: 24
 ```]
 
-The 11 computers, then the two wanted years for each of the 4 makers, then the 11 computers once more
-for the set: $11 + 4 dot 2 + 11 = 30$ records, against 275, and the same answer. The answers are
-remembered for one statement only, since the next one may find other rows.
+The 11 computers around, the 2 wanted years, and the 11 computers once more to group them: 24 records,
+against 30 run once per maker and 275 per row. When nothing is wanted, every maker passes, as in
+@ch-division. The grouping is `DIVIDE BY`'s pass over each maker's rows, with a hash table in place of
+the sort. What still sets the two apart is the scan around: the query asks about each computer and
+reads them all, where `DIVIDE BY` reads the pairs once.
+
+The planner knows only this shape. With `d.year > w.year` in place of the equality, the inner
+subquery isn't a hash anti-join, there's no division, and the middle runs once per maker as before.
+The answers are remembered for one statement only, since the next one may find other rows.
 
 == Moving a test out
 
@@ -195,27 +208,26 @@ the attributes it names are there.
 The data of @ch-division's `division-cost`, in a sorted store, and a `consoles` table that holds the key
 of every tenth computer. Running each subquery once per row is only measured at the smallest
 size, and the lookup only for the second query:#footnote[The program is #repo("book/code/ch14/src/bin/semi-cost.rs"). Each time is one run, and
-varies from run to run, here more than usual: the machine was busy. The counts don't vary.]
+varies from run to run. The counts don't.]
 
 #output(title: "$ semi-cost DIR")[```
   rows query     how         answer       read        ms
-   366 division  per row         66     269010     246.9
-   366 division  planner         66        932       1.1
-   366 by key    per row         36      13542      12.7
+   366 division  per row         66     269010     229.7
+   366 division  planner         66        734       0.7
+   366 by key    per row         36      13542      12.2
    366 by key    lookup          36        402       0.5
-   366 by key    planner         36        402       0.4
-  3666 division  planner        666       9332      11.4
-  3666 by key    lookup         366       4032       4.5
-  3666 by key    planner        366       4032       3.2
- 36666 division  planner       6666      93332     178.2
- 36666 by key    lookup        3666      40332      74.1
- 36666 by key    planner       3666      40332      50.3
+   366 by key    planner         36        402       0.3
+  3666 division  planner        666       7334       7.7
+  3666 by key    lookup         366       4032       4.3
+  3666 by key    planner        366       4032       3.0
+ 36666 division  planner       6666      73334      77.2
+ 36666 by key    lookup        3666      40332      44.9
+ 36666 by key    planner       3666      40332      31.6
 ```]
 
-Division as a double `NOT EXISTS` now reads $2 n + d m$ records, with `d` the number of makers: the
-computers, the wanted years once per maker, and the computers again for the set. At 366 rows that's
-932 against 269,010, and it grows linearly. `DIVIDE BY` reads $n + m$, 368. That's two and a half
-times fewer where it was seven hundred times fewer.
+Division as a double `NOT EXISTS` now reads $2 n + m$ records: the computers around, the computers
+again for the groups, and the wanted years once. At 366 rows that's 734 against 269,010, and it grows
+linearly. `DIVIDE BY` reads $n + m$, 368: half, where it was seven hundred times fewer.
 
 Every console here names a computer, so the lookup and the merge read the same records: `n`, and one
 per console. The merge is still faster, by about a third: it walks the consoles once, where the lookup
@@ -231,11 +243,9 @@ That's a semi-join: the `EXISTS` subquery, run as a join that keeps one side.
    set that each row looks itself up in. That's decorrelation.],
   [A subquery that needs the row around it any other way runs once for each value of the attributes it
    names, and a test that names only that row moves out of it.],
-  [Measured: the double `NOT EXISTS` at 366 rows reads 932 records instead of 269,010, and grows
+  [A `NOT EXISTS` whose only test is a hash anti-join tied to its rows and to the row around is a
+   division, and runs once, grouped.],
+  [Measured: the double `NOT EXISTS` at 366 rows reads 734 records instead of 269,010, and grows
    linearly.],
 )
 
-#todo(
-  [Run a correlated subquery once for all its values, grouped, instead of once per value: for division,
-   that's `DIVIDE BY`.],
-)

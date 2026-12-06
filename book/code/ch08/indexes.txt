@@ -121,3 +121,30 @@ plan:
 (20 rows)
 rows visited: 60
 
+$ sql DIR "DROP INDEX ON computers (year)" --sorted
+dropped the index on computers.year: 60 entries
+
+$ sql DIR "SELECT attributes FROM tables WHERE key = 'computers'" --sorted
+plan:
+  From tables (table 0)
+    Project attributes
+      Get 'computers' (get: one lookup)
+ attributes
+--------------------------
+ maker text, year integer
+(1 row)
+rows visited: 1
+
+$ sql DIR "SELECT key, maker FROM computers WHERE year = 1982" --sorted
+plan:
+  From computers (table 1)
+    Project key, maker
+      Filter year = 1982
+        FullScan (scan: the table's keys)
+ key | maker
+-----+---------
+ c36 | maker-0
+ c6  | maker-0
+(2 rows)
+rows visited: 60
+

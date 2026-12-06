@@ -206,7 +206,7 @@ CREATE TABLE games (title TEXT, title INTEGER)
 error: there is already an attribute title
 
 INSERT INTO tables VALUES ('games', 3, 'title text')
-error: tables is written only by CREATE TABLE, CREATE INDEX and DROP TABLE
+error: tables is written only by CREATE and DROP statements
 
 SELECT * FROM games
 error: no table named games
@@ -508,8 +508,8 @@ others.
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 5
-// body: 719e3893089f
+// revision: 6
+// body: aea2357d14e7
 // activity: 2026-12-02 | r1 | stage | yabiir | note | tracking started at research-done
 // activity: 2026-12-02 | r1 | stage | yabiir | note | new chapter, not reviewed by the author
 // chapter-status:end

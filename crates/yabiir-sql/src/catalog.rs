@@ -74,6 +74,11 @@ pub enum Statement {
         table: String,
         attribute: String,
     },
+    /// `DROP INDEX ON table (attribute)`.
+    DropIndex {
+        table: String,
+        attribute: String,
+    },
 }
 
 /// `CREATE TABLE name (attributes)`.
@@ -252,7 +257,8 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
         let index = p.is_word("INDEX");
         p.next = start;
         if index {
-            create_index(&mut p)?
+            let (table, attribute) = index_target(&mut p, "CREATE")?;
+            Statement::CreateIndex { table, attribute }
         } else {
             Statement::Create(create(&mut p)?)
         }
@@ -265,9 +271,18 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
     } else if p.is_word("UPDATE") {
         Statement::Update(table::update(&mut p)?)
     } else if p.is_word("DROP") {
+        let start = p.next;
         p.advance();
-        p.expect_word("TABLE")?;
-        Statement::Drop(table::name(&mut p, "a table")?.to_ascii_lowercase())
+        let index = p.is_word("INDEX");
+        p.next = start;
+        if index {
+            let (table, attribute) = index_target(&mut p, "DROP")?;
+            Statement::DropIndex { table, attribute }
+        } else {
+            p.advance();
+            p.expect_word("TABLE")?;
+            Statement::Drop(table::name(&mut p, "a table")?.to_ascii_lowercase())
+        }
     } else {
         return Err(p.error("CREATE, SELECT, INSERT, DELETE, UPDATE or DROP"));
     };
@@ -349,9 +364,10 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
     })
 }
 
-/// `CREATE INDEX ON table (attribute)`.
-fn create_index(p: &mut Parser) -> Result<Statement, ParseError> {
-    p.expect_word("CREATE")?;
+/// `CREATE INDEX ON table (attribute)` or `DROP INDEX ON table (attribute)`,
+/// where `verb` is the first word: the table and the attribute.
+fn index_target(p: &mut Parser, verb: &str) -> Result<(String, String), ParseError> {
+    p.expect_word(verb)?;
     p.expect_word("INDEX")?;
     p.expect_word("ON")?;
     let table = table::name(p, "a table")?.to_ascii_lowercase();
@@ -364,7 +380,7 @@ fn create_index(p: &mut Parser) -> Result<Statement, ParseError> {
         return Err(p.error("')'"));
     }
     p.advance();
-    Ok(Statement::CreateIndex { table, attribute })
+    Ok((table, attribute))
 }
 
 /// The attributes, the foreign keys among them, those of the foreign keys
@@ -868,6 +884,12 @@ pub enum Outcome {
         table: String,
         attribute: String,
         rows: usize,
+    },
+    /// The index dropped, and how many entries went with it.
+    IndexDropped {
+        table: String,
+        attribute: String,
+        entries: usize,
     },
     Rows(Rows),
 }
@@ -1520,6 +1542,115 @@ impl<'a> Database<'a> {
         Ok(count)
     }
 
+    /// Drop the index on `attribute` of `table`, complete or being built.
+    /// One batch takes it out of the catalog row, with a check of the
+    /// version read; from then on no write keeps its entries, and a write
+    /// planned before fails its check of the catalog row. Then the entries
+    /// go, a page at a time, each page with a check that the catalog row is
+    /// still the one written: a `CREATE INDEX` of the same attribute in
+    /// between rewrites it and builds its own entries, and the drop leaves
+    /// the rest to it. An index scan tests every row it gets, so an entry
+    /// left over costs a read and never a wrong row. A foreign key keeps
+    /// its entries for its own checks, so dropping its index only stops the
+    /// planner from reading them.
+    pub fn drop_index(&self, name: &str, attribute: &str) -> Result<usize, Error> {
+        let key = self.catalog_key(&name.to_ascii_lowercase());
+        let mut written = None;
+        for attempt in 0..WRITE_ATTEMPTS {
+            let mut table = self.writable(name)?;
+            let i = table
+                .schema
+                .index_of(attribute)?;
+            let before = (
+                table
+                    .indexed
+                    .len(),
+                table
+                    .building
+                    .len(),
+            );
+            table
+                .indexed
+                .retain(|&j| j != i);
+            table
+                .building
+                .retain(|&j| j != i);
+            if before
+                == (
+                    table
+                        .indexed
+                        .len(),
+                    table
+                        .building
+                        .len(),
+                )
+            {
+                return Err(Error::NoIndex(format!("{}.{attribute}", table.name)));
+            }
+            let batch = vec![
+                Op::Check {
+                    key: key.clone(),
+                    cond: Cond::Version(table.version),
+                },
+                self.catalog_row(&table)?,
+            ];
+            match self
+                .store
+                .write_batch(batch)
+                .wait()
+            {
+                Ok(_) => {
+                    written = Some((table, i));
+                    break;
+                }
+                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let Some((table, i)) = written else {
+            return Err(Error::TooManyConflicts(WRITE_ATTEMPTS));
+        };
+        if table
+            .references
+            .iter()
+            .any(|(j, _)| *j == i)
+        {
+            return Ok(0);
+        }
+        let Some(version) = self
+            .store
+            .get_versioned(&key)?
+            .map(|v| v.version)
+        else {
+            return Err(Error::UnknownTable(table.name));
+        };
+        let entries = self.stored_keys_under(&encode_key(&[
+            Datum::Integer(index_id(table.id)),
+            Datum::Integer(i as i64),
+        ]))?;
+        let mut gone = 0;
+        for page in entries.chunks(DROP_PAGE) {
+            let mut batch = vec![Op::Check {
+                key: key.clone(),
+                cond: Cond::Version(version),
+            }];
+            batch.extend(
+                page.iter()
+                    .map(|key| Op::Delete { key: key.clone() }),
+            );
+            match self
+                .store
+                .write_batch(batch)
+                .wait()
+            {
+                Ok(_) => gone += page.len(),
+                Err(yabiir::Error::ConditionFailed { .. }) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(gone)
+    }
+
     /// `plan`, a plan of `table`, reading the index of one of its tests
     /// instead of every row, when that reads fewer records: the entries
     /// that pass, counted in the keydir without reading one, and a `get`
@@ -1635,7 +1766,12 @@ impl<'a> Database<'a> {
     /// Every stored key that starts with `prefix`: a range of a sorted
     /// store, and every key of a hashed one.
     fn stored_keys(&self, prefix: i64) -> Result<Vec<Vec<u8>>, Error> {
-        let prefix = encode_key(&[Datum::Integer(prefix)]);
+        self.stored_keys_under(&encode_key(&[Datum::Integer(prefix)]))
+    }
+
+    /// The stored keys that start with `prefix`, an encoded key.
+    fn stored_keys_under(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        let prefix = prefix.to_vec();
         if self
             .store
             .key_order()
@@ -3710,6 +3846,11 @@ impl<'a> Database<'a> {
 
     fn run_once(&self, statement: &Statement) -> Result<Outcome, Error> {
         Ok(match statement {
+            Statement::DropIndex { table, attribute } => Outcome::IndexDropped {
+                entries: self.drop_index(table, attribute)?,
+                table: table.clone(),
+                attribute: attribute.clone(),
+            },
             Statement::CreateIndex { table, attribute } => Outcome::Indexed {
                 rows: self.create_index(table, attribute)?,
                 table: table.clone(),
@@ -5220,7 +5361,7 @@ mod tests {
             ),
             (
                 "DELETE FROM tables",
-                "tables is written only by CREATE TABLE, CREATE INDEX and DROP TABLE",
+                "tables is written only by CREATE and DROP statements",
             ),
             (
                 "SELECT key FROM computers UNION SELECT year FROM consoles",
@@ -7108,6 +7249,100 @@ mod tests {
                 copy(all, "INSERT INTO computers VALUES ('ti-99', 'ti', 1982)"),
                 ["apple-ii|1982"]
             );
+        }
+    }
+
+    #[test]
+    fn drop_index_takes_its_entries_and_the_planner_stops_reading_them() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+            run(
+                &db,
+                "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)",
+            )
+            .unwrap();
+            run(&db, "INSERT INTO makers VALUES ('m0', 1950)").unwrap();
+            for n in 0..100i64 {
+                run(
+                    &db,
+                    &format!(
+                        "INSERT INTO computers VALUES ('k{n:03}', 'm0', {})",
+                        1970 + n % 30
+                    ),
+                )
+                .unwrap();
+            }
+            run(&db, "CREATE INDEX ON computers (year)").unwrap();
+            run(&db, "CREATE INDEX ON computers (maker)").unwrap();
+            let plan = plan_of(&db, "SELECT key FROM computers WHERE year = 1982");
+            assert_eq!(
+                plan.contains("IndexScan"),
+                order == KeyOrder::Sorted,
+                "{plan}"
+            );
+            let stale = db
+                .table("computers")
+                .unwrap();
+            assert!(matches!(
+                run(&db, "DROP INDEX ON computers (year)").unwrap(),
+                Outcome::IndexDropped { entries: 100, .. }
+            ));
+            assert_eq!(
+                index_and_rows(&db, &store, "computers", 2).0,
+                Vec::<String>::new()
+            );
+            assert!(rows(&db, "SELECT * FROM tables").contains(
+                &"computers|2|maker text indexed references makers, year integer".into()
+            ));
+            let plan = plan_of(&db, "SELECT key FROM computers WHERE year = 1982");
+            assert!(!plan.contains("IndexScan"), "{plan}");
+            // A write planned while the index was there is planned again,
+            // and writes no entry.
+            let Statement::Insert(late) =
+                parse("INSERT INTO computers VALUES ('late', 'm0', 1999)").unwrap()
+            else {
+                unreachable!()
+            };
+            assert!(matches!(
+                table::insert_in(
+                    &late.values,
+                    &stale.schema,
+                    db.extent(&stale),
+                    &db.guard(&stale)
+                        .unwrap()
+                ),
+                Err(Error::CatalogChanged(_))
+            ));
+            run(&db, "INSERT INTO computers VALUES ('late', 'm0', 1999)").unwrap();
+            assert_eq!(
+                index_and_rows(&db, &store, "computers", 2).0,
+                Vec::<String>::new()
+            );
+            assert!(matches!(
+                run(&db, "DROP INDEX ON computers (year)"),
+                Err(Error::NoIndex(_))
+            ));
+            // A foreign key's entries stay, for its own checks.
+            assert!(matches!(
+                run(&db, "DROP INDEX ON computers (maker)").unwrap(),
+                Outcome::IndexDropped { entries: 0, .. }
+            ));
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 1);
+            assert_eq!(entries, rows_now);
+            assert!(matches!(
+                run(&db, "DELETE FROM makers WHERE key = 'm0'"),
+                Err(Error::StillReferenced { .. })
+            ));
+            // And it can be built again.
+            assert!(matches!(
+                run(&db, "CREATE INDEX ON computers (year)").unwrap(),
+                Outcome::Indexed { rows: 101, .. }
+            ));
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
+            assert_eq!(entries, rows_now);
         }
     }
 

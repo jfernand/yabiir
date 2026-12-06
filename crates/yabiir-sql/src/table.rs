@@ -303,6 +303,8 @@ pub enum Error {
     KeyIndexed(String),
     /// `CREATE INDEX` on an attribute that has one.
     IndexExists(String),
+    /// `DROP INDEX` on an attribute that has none.
+    NoIndex(String),
     /// `DROP TABLE` of a table another table's foreign key references.
     TableReferenced {
         table: String,
@@ -340,10 +342,9 @@ impl fmt::Display for Error {
             Error::UnknownTable(t) => write!(f, "no table named {t}"),
             Error::TableExists(t) => write!(f, "table {t} already exists"),
             Error::RepeatedAttribute(name) => write!(f, "there is already an attribute {name}"),
-            Error::ReadOnlyTable(t) => write!(
-                f,
-                "{t} is written only by CREATE TABLE, CREATE INDEX and DROP TABLE"
-            ),
+            Error::ReadOnlyTable(t) => {
+                write!(f, "{t} is written only by CREATE and DROP statements")
+            }
             Error::NotUnionCompatible { left, right } => {
                 write!(
                     f,
@@ -402,6 +403,7 @@ impl fmt::Display for Error {
             Error::CatalogChanged(t) => write!(f, "table {t} changed while the statement ran"),
             Error::KeyIndexed(t) => write!(f, "the key of {t} is indexed by the keydir already"),
             Error::IndexExists(a) => write!(f, "{a} has an index already"),
+            Error::NoIndex(a) => write!(f, "{a} has no index"),
             Error::TableReferenced { table, by } => {
                 write!(f, "table {table} is still referenced by {by}")
             }

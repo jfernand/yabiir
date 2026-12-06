@@ -74,6 +74,9 @@ fn main() {
         Ok(Outcome::Indexed { table, attribute, rows }) => {
             println!("indexed {table}.{attribute}: {rows} {}", rows_word(rows))
         }
+        Ok(Outcome::IndexDropped { table, attribute, entries }) => {
+            println!("dropped the index on {table}.{attribute}: {entries} {}", if entries == 1 { "entry" } else { "entries" })
+        }
         Ok(Outcome::Dropped { table, rows }) => {
             println!("dropped table {table} and its {rows} {}", rows_word(rows))
         }

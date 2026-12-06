@@ -303,6 +303,35 @@ the planner leaves the index alone, and running `CREATE INDEX` again finishes it
 @ch-foreign-keys keep entries of the same form for their own checks, so an index on one is complete
 at once.
 
+`DROP INDEX` undoes it in two steps. One batch takes the word out of the catalog row, so from then on
+no write keeps the entries, and the planner stops reading them. Then the entries go, a thousand a
+batch:
+
+#output(title: "$ sql DIR \"…\" --sorted", size: 6.8pt)[```
+DROP INDEX ON computers (year)
+dropped the index on computers.year: 60 entries
+
+SELECT key, maker FROM computers WHERE year = 1982
+plan:
+  From computers (table 1)
+    Project key, maker
+      Filter year = 1982
+        FullScan (scan: the table's keys)
+ key | maker
+-----+---------
+ c36 | maker-0
+ c6  | maker-0
+(2 rows)
+rows visited: 60
+```]
+
+A `CREATE INDEX` of the same attribute could start while those entries are going, and its entries
+have the same keys. So each batch of the drop also checks that the catalog row is the one the drop
+wrote. If a `CREATE INDEX` has changed it, the drop stops and leaves the rest. An entry left over
+from before names a row that may have changed since. That costs an index scan a read, and never a
+wrong answer, because the scan tests every row it gets. Dropping the index of a foreign key takes
+only the word: the key's own checks still need the entries.
+
 == Inverted indices
 
 An _inverted index_ is the secondary index of a search engine, with many entries per record. Each
@@ -359,13 +388,13 @@ That's a secondary index: one more table, paid for on every write.
 )
 
 #todo(
-  [`DROP INDEX`; `DELETE` and `UPDATE` reading an index; the planner using a foreign key's entries
-   without `CREATE INDEX`.],
+  [`DELETE` and `UPDATE` reading an index; the planner using a foreign key's entries without
+   `CREATE INDEX`.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 8
-// body: 1aa08db56912
+// revision: 9
+// body: 74dc0510a0ba
 // activity: 2026-11-22 | r5 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r5 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r5 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

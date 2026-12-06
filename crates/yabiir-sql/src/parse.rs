@@ -42,6 +42,12 @@ pub(crate) enum Token {
     RightParen,
     Comma,
     Plus,
+    /// `-` not followed by a digit; `-1` is an integer.
+    Minus,
+    Slash,
+    Percent,
+    /// `||`.
+    Concat,
     Integer(i64),
     String(Vec<u8>),
     End,
@@ -58,6 +64,10 @@ impl fmt::Display for Token {
             Token::RightParen => f.write_str("')'"),
             Token::Comma => f.write_str("','"),
             Token::Plus => f.write_str("'+'"),
+            Token::Minus => f.write_str("'-'"),
+            Token::Slash => f.write_str("'/'"),
+            Token::Percent => f.write_str("'%'"),
+            Token::Concat => f.write_str("'||'"),
             Token::Integer(n) => write!(f, "{n}"),
             Token::String(_) => f.write_str("a string"),
             Token::End => f.write_str("the end of the query"),
@@ -100,6 +110,25 @@ pub(crate) fn tokenize(text: &str) -> Result<Vec<(usize, Token)>, ParseError> {
             b'+' => {
                 tokens.push((start, Token::Plus));
                 i += 1;
+            }
+            b'-' if !bytes
+                .get(i + 1)
+                .is_some_and(u8::is_ascii_digit) =>
+            {
+                tokens.push((start, Token::Minus));
+                i += 1;
+            }
+            b'/' => {
+                tokens.push((start, Token::Slash));
+                i += 1;
+            }
+            b'%' => {
+                tokens.push((start, Token::Percent));
+                i += 1;
+            }
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                tokens.push((start, Token::Concat));
+                i += 2;
             }
             b @ (b'(' | b')' | b',') => {
                 tokens.push((

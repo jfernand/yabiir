@@ -438,6 +438,12 @@ pub enum Error {
     ForeignKeyIndex(String),
     /// `ALTER TABLE` of the key, which identifies the rows.
     KeyAltered(String),
+    /// An expression whose domains don't fit: text added to an integer,
+    /// say.
+    Expression(String),
+    /// Arithmetic with no answer: a division by zero, or a value that
+    /// doesn't fit in 64 bits.
+    Arithmetic(String),
     /// `ALTER TABLE … DROP` of a table's only attribute after its key.
     LastAttribute(String),
     /// A change of domain of an attribute with index entries, which hold
@@ -546,6 +552,8 @@ impl fmt::Display for Error {
             Error::IndexExists(a) => write!(f, "{a} has an index already"),
             Error::NoIndex(a) => write!(f, "{a} has no index"),
             Error::KeyAltered(t) => write!(f, "the key of {t} can't be altered"),
+            Error::Expression(why) => f.write_str(why),
+            Error::Arithmetic(why) => f.write_str(why),
             Error::LastAttribute(t) => write!(f, "{t} needs an attribute besides its key"),
             Error::IndexedAttribute(a) => {
                 write!(
@@ -626,6 +634,8 @@ pub struct Select {
     pub distinct: bool,
     pub fields: Fields,
     pub condition: Option<Condition>,
+    /// The rest of the `WHERE`, as in [`Delete`].
+    pub test: Option<Box<crate::expr::Cond>>,
 }
 
 /// The projection. Names are as written, upper-cased by the tokenizer, and
@@ -754,6 +764,9 @@ pub struct Insert {
 pub struct Delete {
     pub table: String,
     pub condition: Option<Condition>,
+    /// The rest of the `WHERE`, when it's more than an attribute against a
+    /// literal: tests of expressions, run on the rows `condition` finds.
+    pub test: Option<Box<crate::expr::Cond>>,
 }
 
 /// `UPDATE table SET assignments [WHERE condition]`.
@@ -762,6 +775,8 @@ pub struct Update {
     pub table: String,
     pub assignments: Vec<Assignment>,
     pub condition: Option<Condition>,
+    /// As in [`Delete`].
+    pub test: Option<Box<crate::expr::Cond>>,
 }
 
 /// `field = value`.
@@ -777,6 +792,8 @@ pub enum Value {
     Literal(Datum),
     /// A field of the row as it was, plus an integer.
     Plus(String, i64),
+    /// Any other expression of the row as it was.
+    Expr(crate::expr::Expr),
 }
 
 const RESERVED: [&str; 16] = [
@@ -809,10 +826,13 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
 
 fn select(p: &mut Parser) -> Result<Select, ParseError> {
     let (distinct, fields) = projection(p)?;
+    let (condition, test) = split_where(p)?;
+    let test = test.map(Box::new);
     Ok(Select {
         distinct,
         fields,
-        condition: where_clause(p)?,
+        condition,
+        test,
     })
 }
 
@@ -835,13 +855,79 @@ pub(crate) fn projection(p: &mut Parser) -> Result<(bool, Fields), ParseError> {
     Ok((distinct, Fields::Named(names)))
 }
 
-/// `[WHERE condition]`.
-pub(crate) fn where_clause(p: &mut Parser) -> Result<Option<Condition>, ParseError> {
+/// A `WHERE`: any test of expressions. Its
+/// first part that tests an attribute against a literal, alone or joined
+/// to the rest by `AND`, becomes the condition the plan finds rows by, as in
+/// a `SELECT`; whatever is left is tested on each row found.
+fn split_where(
+    p: &mut Parser,
+) -> Result<(Option<Condition>, Option<crate::expr::Cond>), ParseError> {
+    use crate::expr::Cond;
     if !p.is_word("WHERE") {
-        return Ok(None);
+        return Ok((None, None));
     }
     p.advance();
-    condition(p).map(Some)
+    let start = p.next;
+    // The store's own form first: what it parses keeps its plan.
+    if let Ok(simple) = condition(p)
+        && *p.peek() == Token::End
+    {
+        return Ok((Some(simple), None));
+    }
+    p.next = start;
+    let mut parts = match crate::expr::cond(p)? {
+        Cond::And(all) => all,
+        one => vec![one],
+    };
+    let simple = parts
+        .iter()
+        .position(|c| as_condition(c).is_some());
+    let condition = simple.map(|i| as_condition(&parts.remove(i)).expect("found"));
+    let test = match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(Cond::And(parts)),
+    };
+    Ok((condition, test))
+}
+
+/// A test of an attribute against literals, as a [`Condition`].
+fn as_condition(c: &crate::expr::Cond) -> Option<Condition> {
+    use crate::expr::{Cond, Expr};
+    let literal = |e: &Expr| match e {
+        Expr::Literal(d) => Some(d.clone()),
+        _ => None,
+    };
+    match c {
+        Cond::Compare(l, cmp, r) => Some(Condition {
+            field: l
+                .as_attribute()?
+                .to_string(),
+            test: match cmp {
+                None => Test::Equals(literal(r)?),
+                Some(cmp) => Test::Compare(*cmp, literal(r)?),
+            },
+        }),
+        Cond::Between {
+            value,
+            low,
+            high,
+            negated,
+        } => {
+            let (low, high) = (literal(low)?, literal(high)?);
+            Some(Condition {
+                field: value
+                    .as_attribute()?
+                    .to_string(),
+                test: if *negated {
+                    Test::NotBetween(low, high)
+                } else {
+                    Test::Between(low, high)
+                },
+            })
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn name(p: &mut Parser, expected: &str) -> Result<String, ParseError> {
@@ -916,10 +1002,10 @@ pub(crate) fn insert(p: &mut Parser) -> Result<Insert, ParseError> {
         return Err(p.error("'('"));
     }
     p.advance();
-    let mut values = vec![literal(p)?];
+    let mut values = vec![constant(p)?];
     while *p.peek() == Token::Comma {
         p.advance();
-        values.push(literal(p)?);
+        values.push(constant(p)?);
     }
     if *p.peek() != Token::RightParen {
         return Err(p.error("',' or ')'"));
@@ -928,12 +1014,38 @@ pub(crate) fn insert(p: &mut Parser) -> Result<Insert, ParseError> {
     Ok(Insert { table, values })
 }
 
+/// An expression that names no attribute, computed: a value of `VALUES`.
+fn constant(p: &mut Parser) -> Result<Datum, ParseError> {
+    let at = p.next;
+    let e = crate::expr::expr(p)?;
+    let fail = |e: Error| ParseError {
+        at: p.tokens[at].0,
+        message: e.to_string(),
+    };
+    let (bound, _) = e
+        .bind(&|name| {
+            Err(Error::Expression(format!(
+                "a value of VALUES can't name an attribute, and {} is one",
+                name.to_ascii_lowercase()
+            )))
+        })
+        .map_err(fail)?;
+    bound
+        .constant()
+        .map_err(fail)
+}
+
 pub(crate) fn delete(p: &mut Parser) -> Result<Delete, ParseError> {
     p.expect_word("DELETE")?;
     p.expect_word("FROM")?;
     let table = name(p, "a table")?;
-    let condition = where_clause(p)?;
-    Ok(Delete { table, condition })
+    let (condition, test) = split_where(p)?;
+    let test = test.map(Box::new);
+    Ok(Delete {
+        table,
+        condition,
+        test,
+    })
 }
 
 pub(crate) fn update(p: &mut Parser) -> Result<Update, ParseError> {
@@ -945,11 +1057,13 @@ pub(crate) fn update(p: &mut Parser) -> Result<Update, ParseError> {
         p.advance();
         assignments.push(assignment(p)?);
     }
-    let condition = where_clause(p)?;
+    let (condition, test) = split_where(p)?;
+    let test = test.map(Box::new);
     Ok(Update {
         table,
         assignments,
         condition,
+        test,
     })
 }
 
@@ -959,19 +1073,15 @@ fn assignment(p: &mut Parser) -> Result<Assignment, ParseError> {
         return Err(p.error("'='"));
     }
     p.advance();
-    let value = if matches!(p.peek(), Token::Word(_)) {
-        let source = name(p, "a field or a literal")?;
-        if *p.peek() != Token::Plus {
-            return Err(p.error("'+'"));
-        }
-        p.advance();
-        let Token::Integer(n) = *p.peek() else {
-            return Err(p.error("an integer"));
-        };
-        p.advance();
-        Value::Plus(source, n)
-    } else {
-        Value::Literal(literal(p)?)
+    use crate::expr::{Expr, Op};
+    // A literal and an attribute plus an integer keep their own forms.
+    let value = match crate::expr::expr(p)? {
+        Expr::Literal(d) => Value::Literal(d),
+        Expr::Binary(Op::Add, l, r) => match (*l, *r) {
+            (Expr::Attribute(source), Expr::Literal(Datum::Integer(n))) => Value::Plus(source, n),
+            (l, r) => Value::Expr(Expr::Binary(Op::Add, Box::new(l), Box::new(r))),
+        },
+        e => Value::Expr(e),
     };
     Ok(Assignment { field, value })
 }
@@ -1003,6 +1113,13 @@ pub enum Plan {
     },
     /// The input's rows, each once.
     Distinct(Box<Plan>),
+    /// The input's rows that pass a test of expressions: bound, and as
+    /// written.
+    Test {
+        test: crate::expr::BoundCond,
+        written: crate::expr::Cond,
+        input: Box<Plan>,
+    },
     /// The rows whose field `attribute` passes `test`, found in the index
     /// on it: a range of entries, then a `get` for each. Only in a sorted
     /// store, and only for a table of a catalog.
@@ -1114,6 +1231,13 @@ pub fn plan(select: &Select, schema: &Schema, order: KeyOrder) -> Result<Plan, E
             input: Box::new(Plan::FullScan),
         },
     };
+    plan = with_test(
+        plan,
+        select
+            .test
+            .as_deref(),
+        schema,
+    )?;
     let keeps_key = projection
         .as_ref()
         .is_none_or(|indices| indices.contains(&0));
@@ -1342,6 +1466,20 @@ fn run(
                 emit(row);
             }
         }),
+        Plan::Test { test, input, .. } => {
+            let mut failed = None;
+            run(input, schema, extent, visited, &mut |row| {
+                if failed.is_some() {
+                    return;
+                }
+                match test.holds(&row) {
+                    Ok(true) => emit(row),
+                    Ok(false) => {}
+                    Err(e) => failed = Some(e),
+                }
+            })?;
+            failed.map_or(Ok(()), Err)
+        }
         Plan::Project { indices, input, .. } => run(input, schema, extent, visited, &mut |row| {
             emit(
                 indices
@@ -1417,24 +1555,27 @@ impl Plan {
                 .iter()
                 .map(|n| n.to_string())
                 .collect(),
-            Plan::Filter { input, .. } | Plan::Distinct(input) => input.columns(schema),
+            Plan::Filter { input, .. } | Plan::Test { input, .. } | Plan::Distinct(input) => {
+                input.columns(schema)
+            }
             Plan::Project { names, .. } => names.clone(),
         }
     }
 
     /// Whether `row`, read again by its key, still passes this plan's
     /// conditions. A leaf's own condition is on the key, which a row keeps.
-    fn still_selects(&self, row: &[Datum]) -> bool {
-        match self {
+    fn still_selects(&self, row: &[Datum]) -> Result<bool, Error> {
+        Ok(match self {
             Plan::FullScan | Plan::Get(_) | Plan::RangeScan(..) => true,
             Plan::IndexScan {
                 attribute, test, ..
             } => test.holds_for(&row[*attribute]),
             Plan::Filter {
                 index, test, input, ..
-            } => test.holds_for(&row[*index]) && input.still_selects(row),
-            Plan::Project { input, .. } | Plan::Distinct(input) => input.still_selects(row),
-        }
+            } => test.holds_for(&row[*index]) && input.still_selects(row)?,
+            Plan::Test { test, input, .. } => test.holds(row)? && input.still_selects(row)?,
+            Plan::Project { input, .. } | Plan::Distinct(input) => input.still_selects(row)?,
+        })
     }
 
     /// `full_scan` says how the rows of a full scan are read.
@@ -1464,6 +1605,10 @@ impl Plan {
                 name, test, input, ..
             } => {
                 writeln!(f, "{indent}Filter {name} {}", test.sql())?;
+                input.explain(f, depth + 1, full_scan)
+            }
+            Plan::Test { written, input, .. } => {
+                writeln!(f, "{indent}Filter {written}")?;
                 input.explain(f, depth + 1, full_scan)
             }
             Plan::Project { names, input, .. } => {
@@ -1805,12 +1950,19 @@ pub fn insert_in(
 /// same condition.
 pub fn plan_delete(delete: &Delete, schema: &Schema, order: KeyOrder) -> Result<Plan, Error> {
     the_store(&delete.table)?;
-    plan_where(
+    let plan = plan_where(
         delete
             .condition
             .as_ref(),
         schema,
         order,
+    )?;
+    with_test(
+        plan,
+        delete
+            .test
+            .as_deref(),
+        schema,
     )
 }
 
@@ -1824,8 +1976,30 @@ pub fn plan_where(
         distinct: false,
         fields: Fields::All,
         condition: condition.cloned(),
+        test: None,
     };
     plan(&select, schema, order)
+}
+
+/// `plan` with a test of expressions on top, its domains checked against
+/// `schema`.
+pub fn with_test(
+    plan: Plan,
+    test: Option<&crate::expr::Cond>,
+    schema: &Schema,
+) -> Result<Plan, Error> {
+    let Some(written) = test else {
+        return Ok(plan);
+    };
+    let test = written.bind(&|n| {
+        let i = schema.index_of(n)?;
+        Ok((i, schema.columns[i].1))
+    })?;
+    Ok(Plan::Test {
+        test,
+        written: written.clone(),
+        input: Box::new(plan),
+    })
 }
 
 /// What a `DELETE` did.
@@ -1900,7 +2074,7 @@ pub fn delete_in(
                 continue;
             };
             let old = extent.row(schema, &key, &current.value)?;
-            if plan.still_selects(&old) {
+            if plan.still_selects(&old)? {
                 guard.row(Some(&old), None, &mut held)?;
                 batch.push(Op::Check {
                     key: key.clone(),
@@ -1943,6 +2117,7 @@ pub fn delete_in(
 enum Compute {
     Set(Datum),
     Add(usize, i64),
+    Expr(crate::expr::Bound),
 }
 
 /// Which rows an `UPDATE` changes, and how.
@@ -1954,6 +2129,18 @@ pub struct UpdatePlan {
 }
 
 impl UpdatePlan {
+    /// The same assignments, on the rows that also pass `test`.
+    pub fn with_test(
+        self,
+        test: Option<&crate::expr::Cond>,
+        schema: &Schema,
+    ) -> Result<Self, Error> {
+        Ok(UpdatePlan {
+            selection: with_test(self.selection, test, schema)?,
+            ..self
+        })
+    }
+
     /// The same assignments, with the rows they change chosen by
     /// `choose(selection)` instead.
     pub(crate) fn with_selection(self, choose: impl FnOnce(Plan) -> Plan) -> UpdatePlan {
@@ -1984,6 +2171,7 @@ impl UpdatePlan {
                             })?,
                     )
                 }
+                Compute::Expr(bound) => bound.eval(old)?,
             };
         }
         Ok(new)
@@ -2002,13 +2190,19 @@ impl fmt::Display for UpdatePlan {
 /// Check an `UPDATE` against the schema, and plan it.
 pub fn plan_update(update: &Update, schema: &Schema, order: KeyOrder) -> Result<UpdatePlan, Error> {
     the_store(&update.table)?;
-    plan_assignments(
+    let plan = plan_assignments(
         &update.assignments,
         update
             .condition
             .as_ref(),
         schema,
         order,
+    )?;
+    plan.with_test(
+        update
+            .test
+            .as_deref(),
+        schema,
     )
 }
 
@@ -2051,6 +2245,22 @@ pub fn plan_assignments(
                 }
                 labels.push(format!("{name} = {source} + {n}"));
                 Compute::Add(from, *n)
+            }
+            Value::Expr(e) => {
+                let (bound, domain) = e.bind(&|n| {
+                    let i = schema.index_of(n)?;
+                    Ok((i, schema.columns[i].1))
+                })?;
+                let wanted = schema.columns[index].1;
+                if domain != wanted {
+                    return Err(Error::Domain {
+                        field: name.clone(),
+                        domain: wanted,
+                        found: e.to_string(),
+                    });
+                }
+                labels.push(format!("{name} = {e}"));
+                Compute::Expr(bound)
             }
         };
         sets.push((index, compute));
@@ -2107,7 +2317,7 @@ pub fn update_in(
             let old = extent.row(schema, &key, &current.value)?;
             if !plan
                 .selection
-                .still_selects(&old)
+                .still_selects(&old)?
             {
                 continue;
             }
@@ -2521,7 +2731,10 @@ mod tests {
         let row = schema()
             .row(b"c64", &moved)
             .unwrap();
-        assert!(!p.still_selects(&row));
+        assert!(
+            !p.still_selects(&row)
+                .unwrap()
+        );
         assert_eq!(
             delete_rows(&p, &schema(), &store)
                 .unwrap()
@@ -2545,6 +2758,65 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn a_where_of_expressions_finds_rows_by_its_simple_part_and_tests_the_rest() {
+        for order in [KeyOrder::Hashed, KeyOrder::Sorted] {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            fill(&store);
+            let select = |text: &str| {
+                sorted(
+                    &exec(&store, text)
+                        .unwrap()
+                        .unwrap(),
+                )
+            };
+            assert_eq!(
+                select("SELECT key WHERE year % 2 = 1"),
+                ["apple-ii", "bbc-micro", "ibm-pc"]
+            );
+            assert_eq!(
+                select("SELECT key WHERE length(maker) > 5 OR key = 'ibm-pc'"),
+                ["c64", "ibm-pc", "zx-spectrum"]
+            );
+            let Statement::Select(s) =
+                parse("SELECT maker WHERE key = 'c64' AND upper(maker) = 'COMMODORE'").unwrap()
+            else {
+                unreachable!()
+            };
+            let p = plan(&s, &schema(), order)
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                p,
+                "Project maker\n  Filter upper(maker) = 'COMMODORE'\n    Get 'c64' (get: one lookup)\n"
+            );
+            let done = update(
+                &store,
+                "UPDATE store SET year = year * 2 WHERE key = 'c64' AND year > 1980",
+            )
+            .unwrap();
+            assert_eq!((done.rows, done.visited), (1, 1));
+            delete(
+                &store,
+                "DELETE FROM store WHERE year BETWEEN 1980 AND 1990 AND maker <> 'ibm'",
+            )
+            .unwrap();
+            assert_eq!(
+                all(&store),
+                [
+                    "apple-ii apple 1977",
+                    "c64 commodore 3964",
+                    "ibm-pc ibm 1981"
+                ]
+            );
+            assert!(matches!(
+                exec(&store, "SELECT * WHERE 1 / (year - 1977) = 0"),
+                Err(Error::Arithmetic(_))
+            ));
+        }
     }
 
     #[test]
@@ -2672,8 +2944,10 @@ mod tests {
             ("DELETE store", 7),
             ("UPDATE store year = 1", 13),
             ("UPDATE store SET year", 21),
-            ("UPDATE store SET year = year", 28),
-            ("UPDATE store SET year = year + 'a'", 31),
+            ("UPDATE store SET year = year +", 30),
+            ("UPDATE store SET year = (year", 29),
+            ("INSERT INTO store VALUES ('a', maker)", 31),
+            ("INSERT INTO store VALUES ('a', 1 / 0)", 31),
             ("DELETE FROM", 11),
             ("DELETE FROM store WHERE", 23),
             ("INSERT INTO store VALUES 'a'", 25),

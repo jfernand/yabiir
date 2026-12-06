@@ -213,6 +213,9 @@ pub enum Predicate {
     /// `AND`.
     Or(Vec<Vec<Predicate>>),
     Not(Box<Predicate>),
+    /// A comparison of expressions that aren't an attribute and a literal,
+    /// or two attributes.
+    Expr(crate::expr::Cond),
 }
 
 impl Predicate {
@@ -235,6 +238,7 @@ impl Predicate {
                 query,
             },
             Predicate::Not(p) => *p,
+            Predicate::Expr(c) => Predicate::Expr(crate::expr::Cond::Not(Box::new(c))),
             or => Predicate::Not(Box::new(or)),
         }
     }
@@ -727,24 +731,32 @@ fn predicate(p: &mut Parser) -> Result<Predicate, ParseError> {
         return Ok(predicate(p)?.negated());
     }
     if *p.peek() == Token::LeftParen {
+        // A condition in parentheses, unless the parenthesis is an
+        // expression's: `(year + 1) * 2 = 3966`.
+        let start = p.next;
         p.advance();
-        let mut alternatives = disjunction(p)?;
-        if *p.peek() != Token::RightParen {
-            return Err(p.error("')'"));
+        let inside = disjunction(p);
+        if let Ok(mut alternatives) = inside
+            && *p.peek() == Token::RightParen
+        {
+            p.advance();
+            if !crate::expr::continues_expression(p) {
+                return Ok(match alternatives.as_mut_slice() {
+                    [one] if one.len() == 1 => one
+                        .pop()
+                        .expect("one"),
+                    _ => Predicate::Or(alternatives),
+                });
+            }
         }
-        p.advance();
-        return Ok(match alternatives.as_mut_slice() {
-            [one] if one.len() == 1 => one
-                .pop()
-                .expect("one"),
-            _ => Predicate::Or(alternatives),
-        });
+        p.next = start;
+        return Ok(simplified(crate::expr::comparison(p)?));
     }
     if let Some(predicate) = membership(p)? {
         return Ok(predicate);
     }
     if !p.is_word("EXISTS") {
-        return Ok(Predicate::Compare(comparison(p)?));
+        return Ok(simplified(crate::expr::comparison(p)?));
     }
     p.advance();
     let query = subquery(p)?;
@@ -752,6 +764,61 @@ fn predicate(p: &mut Parser) -> Result<Predicate, ParseError> {
         negated: false,
         query,
     })
+}
+
+/// A comparison as a test of an attribute, when it is one: against a
+/// literal, or `=` or an order against another attribute. Otherwise a
+/// comparison of expressions.
+fn simplified(cond: crate::expr::Cond) -> Predicate {
+    use crate::expr::{Cond, Expr};
+    let attribute = |e: &Expr| {
+        e.as_attribute()
+            .map(str::to_string)
+    };
+    let literal = |e: &Expr| match e {
+        Expr::Literal(d) => Some(d.clone()),
+        _ => None,
+    };
+    let against = match &cond {
+        Cond::Compare(l, cmp, r) => match (attribute(l), attribute(r), literal(r)) {
+            (Some(field), Some(other), _) => Some((
+                field,
+                match cmp {
+                    None => Against::Attribute(other),
+                    Some(cmp) => Against::Order(*cmp, other),
+                },
+            )),
+            (Some(field), None, Some(d)) => Some((
+                field,
+                Against::Literal(match cmp {
+                    None => Test::Equals(d),
+                    Some(cmp) => Test::Compare(*cmp, d),
+                }),
+            )),
+            _ => None,
+        },
+        Cond::Between {
+            value,
+            low,
+            high,
+            negated,
+        } => match (attribute(value), literal(low), literal(high)) {
+            (Some(field), Some(low), Some(high)) => Some((
+                field,
+                Against::Literal(if *negated {
+                    Test::NotBetween(low, high)
+                } else {
+                    Test::Between(low, high)
+                }),
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    match against {
+        Some((field, against)) => Predicate::Compare(Comparison { field, against }),
+        None => Predicate::Expr(cond),
+    }
 }
 
 /// `(select)`.
@@ -888,6 +955,7 @@ fn one(sources: Vec<Source>, distinct: bool, fields: Fields, condition: Option<C
             distinct,
             fields,
             condition,
+            test: None,
         },
     }
 }
@@ -931,32 +999,6 @@ fn source(p: &mut Parser) -> Result<Source, ParseError> {
         alias,
         query: None,
     })
-}
-
-/// `field op (literal | field) | field [NOT] BETWEEN literal AND literal`.
-fn comparison(p: &mut Parser) -> Result<Comparison, ParseError> {
-    let field = table::name(p, "a field")?;
-    let op = match p.peek() {
-        Token::Equals => None,
-        Token::Order(cmp) => Some(*cmp),
-        _ => {
-            return Ok(Comparison {
-                field,
-                against: Against::Literal(table::test(p)?),
-            });
-        }
-    };
-    let start = p.next;
-    p.advance();
-    let against = match (p.peek(), op) {
-        (Token::Word(_), None) => Against::Attribute(table::name(p, "a field or a literal")?),
-        (Token::Word(_), Some(cmp)) => Against::Order(cmp, table::name(p, "a field or a literal")?),
-        _ => {
-            p.next = start;
-            Against::Literal(table::test(p)?)
-        }
-    };
-    Ok(Comparison { field, against })
 }
 
 /// A table the catalog describes.
@@ -2951,6 +2993,7 @@ impl<'a> Database<'a> {
                 distinct: false,
                 fields: Fields::All,
                 condition: None,
+                test: None,
             };
             let plan = table::plan(
                 &all,
@@ -3112,6 +3155,13 @@ impl<'a> Database<'a> {
             Predicate::Not(p) => {
                 return Ok(Filter::Not(Box::new(self.filter(p, columns, outer, None)?)));
             }
+            Predicate::Expr(cond) => {
+                let bound = cond.bind(&|name| {
+                    let i = find(name)?;
+                    Ok((i, env[i].1))
+                })?;
+                return Ok(Filter::Expr(bound, cond.clone()));
+            }
         };
         let index = find(&c.field)?;
         let other = |other: &str| -> Result<usize, Error> {
@@ -3207,6 +3257,7 @@ impl<'a> Database<'a> {
                 distinct: false,
                 fields: Fields::All,
                 condition: Some(condition),
+                test: None,
             };
             leaf.plan = table::plan(
                 &select,
@@ -3905,9 +3956,10 @@ impl<'a> Database<'a> {
                 false
             }
             Filter::Not(f) => !self.holds(f, env, memo, visited, None)?,
+            Filter::Expr(bound, _) => bound.holds(env)?,
             Filter::Compare(i, Check::Literal(test)) => test.holds_for(&env[*i]),
             Filter::Compare(i, Check::Attribute(j)) => env[*i] == env[*j],
-            Filter::Exists { negated, guard, .. } if !passes(guard, env) => *negated,
+            Filter::Exists { negated, guard, .. } if !passes(guard, env)? => *negated,
             Filter::Exists {
                 negated,
                 plan,
@@ -3972,10 +4024,14 @@ impl<'a> Database<'a> {
                             self.extent(&leaf.table),
                         )?;
                         *visited += found.visited;
-                        found
-                            .rows
-                            .iter()
-                            .any(|row| passes(&plan.filters, row))
+                        let mut any = false;
+                        for row in &found.rows {
+                            if passes(&plan.filters, row)? {
+                                any = true;
+                                break;
+                            }
+                        }
+                        any
                     }
                     Semi::Divide {
                         inner,
@@ -4089,12 +4145,12 @@ impl<'a> Database<'a> {
                     } if !rows.is_empty() => {
                         let found = self.run_leaf(&plan.leaves[0])?;
                         visited += found.visited;
-                        let keys: Vec<Datum> = found
-                            .rows
-                            .into_iter()
-                            .filter(|row| passes(&plan.filters, row))
-                            .map(|row| row[0].clone())
-                            .collect();
+                        let mut keys: Vec<Datum> = Vec::new();
+                        for row in found.rows {
+                            if passes(&plan.filters, &row)? {
+                                keys.push(row[0].clone());
+                            }
+                        }
                         Some((keys, 0))
                     }
                     _ => None,
@@ -4260,6 +4316,13 @@ impl<'a> Database<'a> {
                 .key_order(),
         )?;
         let plan = self.with_index(&table, plan);
+        let plan = table::with_test(
+            plan,
+            delete
+                .test
+                .as_deref(),
+            &table.schema,
+        )?;
         Ok((table, plan))
     }
 
@@ -4274,7 +4337,13 @@ impl<'a> Database<'a> {
             self.store
                 .key_order(),
         )?
-        .with_selection(|plan| self.with_index(&table, plan));
+        .with_selection(|plan| self.with_index(&table, plan))
+        .with_test(
+            update
+                .test
+                .as_deref(),
+            &table.schema,
+        )?;
         Ok((table, plan))
     }
 
@@ -4936,6 +5005,8 @@ enum Filter {
     /// all the tests of any of them.
     Or(Vec<Vec<Filter>>),
     Not(Box<Filter>),
+    /// A comparison of expressions, bound to the attributes, and as written.
+    Expr(crate::expr::BoundCond, crate::expr::Cond),
     /// A subquery: whether it has a row, for each row the test sees.
     Exists {
         negated: bool,
@@ -4951,7 +5022,7 @@ impl Filter {
     /// Whether it has a subquery, at any depth.
     fn has_subquery(&self) -> bool {
         match self {
-            Filter::Compare(..) => false,
+            Filter::Compare(..) | Filter::Expr(..) => false,
             Filter::Exists { .. } => true,
             Filter::Or(alternatives) => alternatives
                 .iter()
@@ -4984,6 +5055,9 @@ impl Filter {
                     .collect(),
             ),
             Filter::Not(f) => Filter::Not(Box::new(f.shifted(by))),
+            Filter::Expr(bound, written) => {
+                Filter::Expr(bound.renumbered(&|i| i - by), written.clone())
+            }
             Filter::Exists { .. } => unreachable!("a subquery isn't moved"),
         }
     }
@@ -4994,6 +5068,11 @@ impl Filter {
         match self {
             Filter::Compare(i, Check::Attribute(j) | Check::Order(_, j)) => [*i, *j].into(),
             Filter::Compare(i, Check::Literal(_)) => [*i].into(),
+            Filter::Expr(bound, _) => {
+                let mut uses = std::collections::BTreeSet::new();
+                bound.uses(&mut uses);
+                uses
+            }
             Filter::Or(alternatives) => alternatives
                 .iter()
                 .flatten()
@@ -5224,20 +5303,33 @@ impl ProductPlan {
 /// it's run, and the tests moved out of it.
 type Subquery<'p> = (bool, &'p ProductPlan, &'p Semi, &'p Vec<Filter>);
 
-/// Whether `row` passes tests that name only its own attributes.
-fn passes(filters: &[Filter], row: &[Datum]) -> bool {
-    filters
-        .iter()
-        .all(|filter| match filter {
+/// Whether `row` passes tests that name only its own attributes. An
+/// expression's arithmetic can fail.
+fn passes(filters: &[Filter], row: &[Datum]) -> Result<bool, Error> {
+    for filter in filters {
+        let pass = match filter {
             Filter::Compare(i, Check::Literal(test)) => test.holds_for(&row[*i]),
             Filter::Compare(i, Check::Attribute(j)) => row[*i] == row[*j],
             Filter::Compare(i, Check::Order(cmp, j)) => cmp.holds(&row[*i], &row[*j]),
-            Filter::Or(alternatives) => alternatives
-                .iter()
-                .any(|all| passes(all, row)),
-            Filter::Not(f) => !passes(std::slice::from_ref(&**f), row),
+            Filter::Expr(bound, _) => bound.holds(row)?,
+            Filter::Or(alternatives) => {
+                let mut any = false;
+                for all in alternatives {
+                    if passes(all, row)? {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            }
+            Filter::Not(f) => !passes(std::slice::from_ref(&**f), row)?,
             Filter::Exists { .. } => unreachable!("only tests of attributes are checked here"),
-        })
+        };
+        if !pass {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The index of `name` among a product's attributes: `table.attribute`,
@@ -5326,7 +5418,9 @@ fn in_key_order(plan: &Plan) -> bool {
     match plan {
         Plan::FullScan | Plan::Get(_) | Plan::RangeScan(..) => true,
         Plan::IndexScan { .. } => false,
-        Plan::Filter { input, .. } | Plan::Distinct(input) => in_key_order(input),
+        Plan::Filter { input, .. } | Plan::Test { input, .. } | Plan::Distinct(input) => {
+            in_key_order(input)
+        }
         Plan::Project { indices, input, .. } => indices.first() == Some(&0) && in_key_order(input),
     }
 }
@@ -5636,6 +5730,7 @@ impl ProductPlan {
                 Filter::Compare(i, Check::Order(cmp, j)) => {
                     format!("{} {} {}", self.name(*i), cmp.sql(), self.name(*j))
                 }
+                Filter::Expr(_, written) => written.to_string(),
                 Filter::Or(alternatives) => {
                     let alternatives: Vec<String> = alternatives
                         .iter()
@@ -8360,6 +8455,121 @@ mod tests {
                     .unwrap_or(n as i64);
                 assert_eq!(row, &format!("k{n:04}|{year}|beige"));
             }
+        }
+    }
+
+    #[test]
+    fn a_where_can_compare_expressions() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            for text in [
+                "CREATE TABLE computers (maker TEXT, year INTEGER)",
+                "CREATE TABLE makers (since INTEGER)",
+                "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+                "INSERT INTO computers VALUES ('c64', 'commodore', 1982)",
+                "INSERT INTO computers VALUES ('zx-spectrum', 'sinclair', 1982)",
+                "INSERT INTO computers VALUES ('amiga', 'commodore', 1985)",
+                "INSERT INTO makers VALUES ('apple', 1976)",
+                "INSERT INTO makers VALUES ('commodore', 1954)",
+                "INSERT INTO makers VALUES ('sinclair', 1961)",
+            ] {
+                run(&db, text).unwrap();
+            }
+            for (query, expected) in [
+                (
+                    "SELECT key FROM computers WHERE year % 2 = 1",
+                    vec!["amiga", "apple-ii"],
+                ),
+                (
+                    "SELECT key FROM computers WHERE length(key) < 5",
+                    vec!["c64"],
+                ),
+                (
+                    "SELECT key FROM computers WHERE (year + 3) * 2 = 3970",
+                    vec!["c64", "zx-spectrum"],
+                ),
+                (
+                    "SELECT key FROM computers WHERE NOT year - 1980 > 2",
+                    vec!["apple-ii", "c64", "zx-spectrum"],
+                ),
+                (
+                    "SELECT key FROM computers WHERE upper(maker) = 'APPLE' OR year > 1984",
+                    vec!["amiga", "apple-ii"],
+                ),
+                (
+                    "SELECT key FROM computers WHERE year BETWEEN 1900 + 80 AND 1990 - 6",
+                    vec!["c64", "zx-spectrum"],
+                ),
+                (
+                    "SELECT key FROM computers WHERE 1982 = year",
+                    vec!["c64", "zx-spectrum"],
+                ),
+                (
+                    "SELECT c.key FROM computers c, makers m WHERE c.maker = m.key AND c.year - m.since > 25",
+                    vec!["amiga", "c64"],
+                ),
+                (
+                    "SELECT key FROM makers m WHERE EXISTS \
+                     (SELECT * FROM computers c WHERE c.maker = m.key AND c.year < m.since + 2)",
+                    vec!["apple"],
+                ),
+                (
+                    "SELECT key FROM computers WHERE CASE WHEN maker = 'commodore' THEN year ELSE 0 END > 1983",
+                    vec!["amiga"],
+                ),
+            ] {
+                assert_eq!(rows(&db, query), expected, "{query}");
+            }
+            let plan = plan_of(&db, "SELECT key FROM computers WHERE year % 2 = 1");
+            assert!(plan.contains("year % 2 = 1"), "{plan}");
+            assert!(matches!(
+                run(
+                    &db,
+                    "SELECT key FROM computers WHERE year / (year - 1977) > 0"
+                ),
+                Err(Error::Arithmetic(_))
+            ));
+            assert!(matches!(
+                run(&db, "SELECT key FROM computers WHERE year + maker = 1"),
+                Err(Error::Expression(_))
+            ));
+            // DELETE and UPDATE: an attribute against a literal still finds
+            // the rows; the rest is tested on each.
+            let Statement::Update(u) =
+                parse("UPDATE computers SET year = year * 10 WHERE key = 'c64' AND year % 2 = 0")
+                    .unwrap()
+            else {
+                unreachable!()
+            };
+            let plan = db
+                .plan_update(&u)
+                .unwrap()
+                .1
+                .to_string();
+            assert!(plan.contains("Filter year % 2 = 0"), "{plan}");
+            assert!(plan.contains("Get 'c64'"), "{plan}");
+            run(
+                &db,
+                "UPDATE computers SET year = year * 10 WHERE key = 'c64' AND year % 2 = 0",
+            )
+            .unwrap();
+            run(
+                &db,
+                "UPDATE computers SET year = year + 1 WHERE length(maker) = 8",
+            )
+            .unwrap();
+            run(&db, "DELETE FROM computers WHERE year - 1980 = 5").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key, year FROM computers"),
+                vec!["apple-ii|1977", "c64|19820", "zx-spectrum|1983"]
+            );
+            assert!(matches!(
+                run(&db, "DELETE FROM computers WHERE year / (year - 1977) = 1"),
+                Err(Error::Arithmetic(_))
+            ));
+            assert_eq!(rows(&db, "SELECT key FROM computers").len(), 3);
         }
     }
 

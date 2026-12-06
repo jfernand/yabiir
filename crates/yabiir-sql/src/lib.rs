@@ -14,6 +14,7 @@
 
 mod ast;
 pub mod catalog;
+pub mod expr;
 pub mod index;
 pub mod key;
 mod parse;

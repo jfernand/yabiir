@@ -27,5 +27,16 @@ q "SELECT * WHERE key = 'c128'"
 q "SELECT * WHERE key = 'c64'"
 q "UPDATE store SET key = 'ibm-pc' WHERE key = 'c128'"
 q "UPDATE store SET key = 'same' WHERE year = 1982"
+q "UPDATE store SET maker = upper(substr(maker, 1, 1)) || substr(maker, 2)"
+q "UPDATE store SET maker = CASE WHEN year < 1980 THEN maker || ', early' ELSE maker END"
+q "SELECT *" --sorted
+q "UPDATE store SET year = year / (year - 1977)"
+q "SELECT key, year WHERE key = 'apple-ii'"
+q "UPDATE store SET year = maker || '?'"
+q "UPDATE store SET year = length(maker) * 1000000000000000000"
+q "INSERT INTO store VALUES ('amiga-' || 'a500', 'Commodore', 1980 + 5)"
+q "SELECT * WHERE key = 'amiga-a500'"
+q "UPDATE store SET year = year - 1 WHERE key = 'zx-spectrum' AND year % 2 = 1"
+q "SELECT key, maker WHERE length(maker) > 4 AND year < 1985" --sorted
 echo "\$ update-race DIR"; $B/update-race "$1/race"; echo
 echo "\$ move-crash DIR"; $B/move-crash "$1/crash"

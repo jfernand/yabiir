@@ -113,6 +113,92 @@ plan:
       FullScan (fold: every row)
 error: key 'same' already exists
 
+$ sql DIR "UPDATE store SET maker = upper(substr(maker, 1, 1)) || substr(maker, 2)"
+plan:
+  Update maker = upper(substr(maker, 1, 1)) || substr(maker, 2) (one batch)
+    FullScan (fold: every row)
+updated 5 rows
+rows visited: 5
+
+$ sql DIR "UPDATE store SET maker = CASE WHEN year < 1980 THEN maker || ', early' ELSE maker END"
+plan:
+  Update maker = CASE WHEN year < 1980 THEN maker || ', early' ELSE maker END (one batch)
+    FullScan (fold: every row)
+updated 5 rows
+rows visited: 5
+
+$ sql DIR "SELECT *" --sorted
+plan:
+  FullScan (fold: every row)
+ key         | maker        | year
+-------------+--------------+------
+ apple-ii    | Apple, early | 1977
+ bbc-micro   | Acorn        | 1982
+ c128        | Cbm          | 1982
+ ibm-pc      | Ibm          | 1982
+ zx-spectrum | Clive        | 1983
+(5 rows)
+rows visited: 5
+
+$ sql DIR "UPDATE store SET year = year / (year - 1977)"
+plan:
+  Update year = year / (year - 1977) (one batch)
+    FullScan (fold: every row)
+error: 1977 / 0 divides by zero
+
+$ sql DIR "SELECT key, year WHERE key = 'apple-ii'"
+plan:
+  Project key, year
+    Get 'apple-ii' (get: one lookup)
+ key      | year
+----------+------
+ apple-ii | 1977
+(1 row)
+rows visited: 1
+
+$ sql DIR "UPDATE store SET year = maker || '?'"
+error: year must be an integer; maker || '?' isn't
+
+$ sql DIR "UPDATE store SET year = length(maker) * 1000000000000000000"
+plan:
+  Update year = length(maker) * 1000000000000000000 (one batch)
+    FullScan (fold: every row)
+error: 12 * 1000000000000000000 doesn't fit in 64 bits
+
+$ sql DIR "INSERT INTO store VALUES ('amiga-' || 'a500', 'Commodore', 1980 + 5)"
+inserted 1 row
+
+$ sql DIR "SELECT * WHERE key = 'amiga-a500'"
+plan:
+  Get 'amiga-a500' (get: one lookup)
+ key        | maker     | year
+------------+-----------+------
+ amiga-a500 | Commodore | 1985
+(1 row)
+rows visited: 1
+
+$ sql DIR "UPDATE store SET year = year - 1 WHERE key = 'zx-spectrum' AND year % 2 = 1"
+plan:
+  Update year = year - 1 (one batch)
+    Filter year % 2 = 1
+      Get 'zx-spectrum' (get: one lookup)
+updated 1 row
+rows visited: 1
+
+$ sql DIR "SELECT key, maker WHERE length(maker) > 4 AND year < 1985" --sorted
+plan:
+  Project key, maker
+    Filter length(maker) > 4
+      Filter year < 1985
+        FullScan (fold: every row)
+ key         | maker
+-------------+--------------
+ apple-ii    | Apple, early
+ bbc-micro   | Acorn
+ zx-spectrum | Clive
+(3 rows)
+rows visited: 6
+
 $ update-race DIR
 8 threads, 2000 increments each
                 expected   added   lost  retries

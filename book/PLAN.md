@@ -113,7 +113,7 @@ Not an operator, but π and σ need it to mean anything beyond one value.
 - On an append-only store, every update is a new record and the old one is garbage until `merge`.
 - Updating the **key** is a delete plus an insert, and the book says so: the key is the identity.
 - **Status:** Chapter 6, *UPDATE*, drafted (2026-11-22), with assignments from a literal or
-  `field + integer`. The lost update and the crash during a change of key are measured
+  `field + integer`, and since 2026-12-05 any expression (see *Expressions* below). The lost update and the crash during a change of key are measured
   (`book/code/ch06/`).
 - **The race:** two concurrent read-modify-writes lose one update. The fix is a compare-and-put:
   read with `get_versioned`, write a batch with `Cond::Version(v)` on the key, retry if the check
@@ -365,3 +365,14 @@ an extension, with grouping defined over sets so it doesn't smuggle bags back in
   are named by attribute id. Not yet: table rename, ADD with REFERENCES/INDEXED, TYPE on an indexed
   attribute, INSERT using defaults.
 
+
+## Expressions (2026-12-05)
+
+- `crates/yabiir-sql/src/expr.rs`: `+ - * / %`, `||`, `length upper lower trim substr replace abs`,
+  `CAST(e AS domain)`, `CASE WHEN … THEN … ELSE … END`; tests with `= <> < <= > >=`, `[NOT] BETWEEN`,
+  `AND`, `OR`, `NOT`. Bound to attribute positions with every domain checked before a row is read;
+  arithmetic is checked, and division by zero or overflow stops the statement (there's no `NULL`).
+- Used by `UPDATE … SET`, `INSERT … VALUES` (constants only), and every `WHERE`: the store layer's
+  `SELECT`/`DELETE`/`UPDATE` plan rows by the first attribute-vs-literal conjunct and put the rest in a
+  `Filter` over it; the SQL layer has `Filter::Expr`. Chapter 6, *Expressions*.
+- Not yet: computed columns in the select list (`SELECT price * 2 AS doubled`).

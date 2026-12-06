@@ -13,12 +13,12 @@ $ forall DIR
 wanted = 1977, 1985
                            read  answer
 NOT EXISTS, once per row    275  commodore
-NOT EXISTS, planned          30  commodore
+NOT EXISTS, planned          24  commodore
 DIVIDE BY                    13  commodore
 
 wanted empty
 NOT EXISTS, once per row     11  apple, atari, commodore, sinclair
-NOT EXISTS, planned          11  apple, atari, commodore, sinclair
+NOT EXISTS, planned          22  apple, atari, commodore, sinclair
 DIVIDE BY                    11  apple, atari, commodore, sinclair
 
 oldest

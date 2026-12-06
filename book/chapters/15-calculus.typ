@@ -209,12 +209,12 @@ has three plans in this book, over the same eleven computers:#footnote[The progr
 wanted = 1977, 1985
                            read  answer
 NOT EXISTS, once per row    275  commodore
-NOT EXISTS, planned          30  commodore
+NOT EXISTS, planned          24  commodore
 DIVIDE BY                    13  commodore
 
 wanted empty
 NOT EXISTS, once per row     11  apple, atari, commodore, sinclair
-NOT EXISTS, planned          11  apple, atari, commodore, sinclair
+NOT EXISTS, planned          22  apple, atari, commodore, sinclair
 DIVIDE BY                    11  apple, atari, commodore, sinclair
 
 oldest
@@ -280,8 +280,8 @@ That's the difference: the calculus states the answer, and the algebra computes 
 
 // chapter-status:begin
 // stage: research-done
-// revision: 5
-// body: 48d5635b3309
+// revision: 6
+// body: c00a08afcd0f
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r1 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

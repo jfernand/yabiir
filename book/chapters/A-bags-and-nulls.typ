@@ -13,14 +13,18 @@ This appendix uses SQL's own words, tables, rows and columns, because it's about
 in #repo("book/code/appA/bags-and-nulls.txt").]
 
 I think both were mistakes, and I'm far from the first: Codd counted duplicate rows among SQL's
-"fatal flaws" @codd1989flaws, C.J. Date took SQL apart in 1984 @date1984critique, and his _SQL and
+"fatal flaws" @codd1988flaws, C.J. Date took SQL apart in 1984 @date1984critique, and his _SQL and
 Relational Theory_ gives the subject a chapter whose title is the whole argument: "No Duplicates, No
 Nulls" @date2015sql.
 
 == Duplicate rows
 
-SQL has allowed duplicate rows from the start, and the standard example in their defence is a
-cash-register receipt @celko2005: buy two bottles of milk and the receipt has two identical lines.
+SQL's first version didn't quite allow them. Chamberlin and Boyce's SEQUEL kept duplicates only where
+counting them matters: "In SEQUEL, the question of duplicates is resolved by the following defaults:
+if a mathematical function is applied to the results of a mapping, duplicates are preserved by the
+mapping; otherwise, duplicates are eliminated. These defaults can be explicitly overridden"
+@chamberlin1974[p.~255]. SQL as standardized turned the default around, and the standard example in
+defence of duplicates is a cash-register receipt @celko2005: buy two bottles of milk and the receipt has two identical lines.
 David Beech used the same example in a letter to _Datamation_ @celko2005. Here's the receipt:
 
 ```sql
@@ -36,6 +40,13 @@ are real. The duplicate is an artifact: the table dropped the one fact that tell
 apart — which line of the receipt each one is. Give the table that column, make it the key, and the
 rows are distinct, the sums are right, and nothing needs a multiset. A yabiir store can't hold the
 bad receipt at all: no two records share a key (@ch-select), so its records are a set.
+
+Codd put it first of the three flaws he found in SQL in 1988: "Flaw No. 1: it permits duplicate rows
+in relations; Flaw No. 2: it supports an inadequately defined kind of nesting of a query within a
+query; Flaw No. 3: it does not adequately support three-valued logic, let alone four." His argument is
+the receipt's, from the other side: "A fact is a fact, and, in a computer, its truth is adequately
+claimed by one assertion — the claim of its truth is not enhanced by repeated assertions"
+@codd1988flaws.
 
 == What bags cost
 
@@ -136,13 +147,13 @@ That's the case against bags and nulls: sets and values, as Codd first wrote the
 
 #todo(
   [Run the examples on PostgreSQL, SQL Server and Oracle, and add their outputs beside SQLite's.],
-  [The 1974 SEQUEL paper, for what SQL's designers wrote at the time about duplicates.],
-  [Codd's "fatal flaws" in his own words, from the 1989 article.],
+  [Check the Codd quotes against a scan of _Datamation_, and add their pages: they come from a
+   transcription.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 1
-// body: 03f934794578
+// revision: 2
+// body: 759e6276641d
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; text complete, not reviewed by the author
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

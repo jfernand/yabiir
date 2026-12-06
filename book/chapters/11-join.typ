@@ -151,8 +151,9 @@ read once and never held. The rows come out in the order of that side, here the 
 
 A hash join needs no key and no order, so it works for any equality. It can't do a θ-join on `<`,
 which a hash can't answer and an order can. It's younger than the other two: System R had only the
-nested loop and the merge @selinger1979, and hash joins came with the main-memory work of the 1980s
-@dewitt1984.
+nested loop and the merge @selinger1979. Hash joins came in the 1980s: the GRACE join, for a database
+machine @kitsuregawa1983, and the _hybrid_ hash join of DeWitt and others, who found that once memory
+is large, hashing is the fastest way to join @dewitt1984.
 
 == Choosing one
 

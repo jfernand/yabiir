@@ -361,6 +361,16 @@ Some of that is yabiir-sql being simple, and a better planner would cut it down:
 "For all" is written as two negations around a correlated subquery, and the planner has to see a
 division in it to run it as one.
 
+As far as I can find, no widely used SQL system does. Claussen, Kemper, Moerkotte and Peithner wrote
+in 1997 that users "are forced to 'work around' universal quantification by nesting not
+exists-clauses", and that "most optimizers of commercial DBMS products cannot properly detect the
+hidden universal quantifications" @claussen1997. Graefe and Cole had measured the algorithms that
+divide directly two years before @graefe1995. What systems do instead is the anti-join. PostgreSQL
+has turned each `NOT EXISTS` into one since version 8.4 @postgres84, and DuckDB removes every
+correlated subquery @duckdb-subqueries by Neumann and Kemper's method @neumann2015, which makes the
+double `NOT EXISTS` two anti-joins, not one division. SQLite 3.53.4 runs it as written, a correlated
+subquery inside another, as yabiir-sql does here.
+
 That's division: "for all", as an operator, and as SQL spells it without one.
 
 #takeaways(
@@ -379,6 +389,3 @@ That's division: "for all", as an operator, and as SQL spells it without one.
    first grows with `n`, the second with `n²`.],
 )
 
-#todo(
-  [Check what SQL implementations make of the double `NOT EXISTS`: whether any recognizes it as division.],
-)

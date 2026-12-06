@@ -13,9 +13,11 @@ another.
 == Relational assignment
 
 Chris Date describes every update as an assignment to a relation variable, and `INSERT` as the
-shorthand for one of them: `INSERT INTO R r` means `R := R ∪ r`. Read that way, a
-one-row `VALUES` is a relation with one tuple, and a query is a relation with any number. The
-statement is the same in both cases.
+shorthand for one of them: `INSERT INTO R r` means `R := R ∪ r`, on the condition that `r` and `R`
+have no tuple in common, so inserting a tuple that's there already is an error, not a no-op
+@date2007ttm. Read that way, a one-row `VALUES` is a relation with one tuple, and a query is a
+relation with any number. The statement is the same in both cases. yabiir-sql's condition is
+stronger than Date's: `r` can't have a key that `R` has, even with different attributes.
 
 Two things follow from the assignment, and yabiir-sql keeps both:
 
@@ -221,5 +223,4 @@ That's `INSERT … SELECT`: the query's answer, inserted as one relation.
 )
 
 #todo(
-  [Cite where Date defines `INSERT` as relational assignment (chapter and page).],
 )

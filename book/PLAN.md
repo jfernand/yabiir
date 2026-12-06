@@ -375,4 +375,5 @@ an extension, with grouping defined over sets so it doesn't smuggle bags back in
 - Used by `UPDATE … SET`, `INSERT … VALUES` (constants only), and every `WHERE`: the store layer's
   `SELECT`/`DELETE`/`UPDATE` plan rows by the first attribute-vs-literal conjunct and put the rest in a
   `Filter` over it; the SQL layer has `Filter::Expr`. Chapter 6, *Expressions*.
-- Not yet: computed columns in the select list (`SELECT price * 2 AS doubled`).
+- Computed columns in the select list, named by `AS` or by the expression as written, in both
+  layers (`Plan::Compute`, `ProductPlan::compute`). Not yet: a computed column in an `IN` subquery.

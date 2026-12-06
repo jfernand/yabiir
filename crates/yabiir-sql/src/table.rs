@@ -644,6 +644,30 @@ pub struct Select {
 pub enum Fields {
     All,
     Named(Vec<String>),
+    /// A list with an expression in it, or a name given with `AS`.
+    Computed(Vec<Item>),
+}
+
+/// An expression of the select list, and the name of its attribute in the
+/// answer: the one after `AS`, or the expression as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub expr: crate::expr::Expr,
+    pub name: String,
+}
+
+impl Item {
+    /// The item as the plan shows it.
+    pub(crate) fn label(&self) -> String {
+        let written = self
+            .expr
+            .to_string();
+        if written == self.name {
+            written
+        } else {
+            format!("{written} AS {}", self.name)
+        }
+    }
 }
 
 /// The selection: a test on one field.
@@ -847,12 +871,46 @@ pub(crate) fn projection(p: &mut Parser) -> Result<(bool, Fields), ParseError> {
         p.advance();
         return Ok((distinct, Fields::All));
     }
-    let mut names = vec![name(p, "'*' or a field")?];
+    let mut items = vec![item(p)?];
     while *p.peek() == Token::Comma {
         p.advance();
-        names.push(name(p, "a field")?);
+        items.push(item(p)?);
     }
-    Ok((distinct, Fields::Named(names)))
+    // Attributes alone keep the plain form.
+    let named: Option<Vec<String>> = items
+        .iter()
+        .map(|(e, alias)| match (e, alias) {
+            (crate::expr::Expr::Attribute(n), None) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    if let Some(names) = named {
+        return Ok((distinct, Fields::Named(names)));
+    }
+    let items = items
+        .into_iter()
+        .map(|(expr, alias)| {
+            let name = alias.map_or_else(|| expr.to_string(), |a| a.to_ascii_lowercase());
+            Item { expr, name }
+        })
+        .collect();
+    Ok((distinct, Fields::Computed(items)))
+}
+
+/// `expression [AS name]`.
+fn item(p: &mut Parser) -> Result<(crate::expr::Expr, Option<String>), ParseError> {
+    if !matches!(
+        p.peek(),
+        Token::Word(_) | Token::Integer(_) | Token::String(_) | Token::LeftParen | Token::Minus
+    ) {
+        return Err(p.error("'*' or a field"));
+    }
+    let e = crate::expr::expr(p)?;
+    if !p.is_word("AS") {
+        return Ok((e, None));
+    }
+    p.advance();
+    Ok((e, Some(name(p, "a name")?)))
 }
 
 /// A `WHERE`: any test of expressions. Its
@@ -1113,6 +1171,12 @@ pub enum Plan {
     },
     /// The input's rows, each once.
     Distinct(Box<Plan>),
+    /// The values of expressions of each of the input's rows: bound, and
+    /// as written.
+    Compute {
+        items: Vec<(crate::expr::Bound, Item)>,
+        input: Box<Plan>,
+    },
     /// The input's rows that pass a test of expressions: bound, and as
     /// written.
     Test {
@@ -1186,7 +1250,7 @@ pub(crate) fn index_range(table: i64, attribute: i64, test: &Test) -> Option<Key
 /// the schema.
 pub fn plan(select: &Select, schema: &Schema, order: KeyOrder) -> Result<Plan, Error> {
     let projection = match &select.fields {
-        Fields::All => None,
+        Fields::All | Fields::Computed(_) => None,
         Fields::Named(names) => Some(
             names
                 .iter()
@@ -1238,9 +1302,28 @@ pub fn plan(select: &Select, schema: &Schema, order: KeyOrder) -> Result<Plan, E
             .as_deref(),
         schema,
     )?;
-    let keeps_key = projection
+    let mut keeps_key = projection
         .as_ref()
         .is_none_or(|indices| indices.contains(&0));
+    if let Fields::Computed(items) = &select.fields {
+        let mut computed = Vec::new();
+        for item in items {
+            let (bound, _) = item
+                .expr
+                .bind(&|n| {
+                    let i = schema.index_of(n)?;
+                    Ok((i, schema.columns[i].1))
+                })?;
+            computed.push((bound, item.clone()));
+        }
+        keeps_key = computed
+            .iter()
+            .any(|(b, _)| *b == crate::expr::Bound::Attribute(0));
+        plan = Plan::Compute {
+            items: computed,
+            input: Box::new(plan),
+        };
+    }
     if let Some(indices) = projection {
         let names = indices
             .iter()
@@ -1466,6 +1549,23 @@ fn run(
                 emit(row);
             }
         }),
+        Plan::Compute { items, input } => {
+            let mut failed = None;
+            run(input, schema, extent, visited, &mut |row| {
+                if failed.is_some() {
+                    return;
+                }
+                let values: Result<Vec<Datum>, Error> = items
+                    .iter()
+                    .map(|(b, _)| b.eval(&row))
+                    .collect();
+                match values {
+                    Ok(values) => emit(values),
+                    Err(e) => failed = Some(e),
+                }
+            })?;
+            failed.map_or(Ok(()), Err)
+        }
         Plan::Test { test, input, .. } => {
             let mut failed = None;
             run(input, schema, extent, visited, &mut |row| {
@@ -1559,6 +1659,13 @@ impl Plan {
                 input.columns(schema)
             }
             Plan::Project { names, .. } => names.clone(),
+            Plan::Compute { items, .. } => items
+                .iter()
+                .map(|(_, item)| {
+                    item.name
+                        .clone()
+                })
+                .collect(),
         }
     }
 
@@ -1574,7 +1681,9 @@ impl Plan {
                 index, test, input, ..
             } => test.holds_for(&row[*index]) && input.still_selects(row)?,
             Plan::Test { test, input, .. } => test.holds(row)? && input.still_selects(row)?,
-            Plan::Project { input, .. } | Plan::Distinct(input) => input.still_selects(row)?,
+            Plan::Project { input, .. } | Plan::Compute { input, .. } | Plan::Distinct(input) => {
+                input.still_selects(row)?
+            }
         })
     }
 
@@ -1609,6 +1718,14 @@ impl Plan {
             }
             Plan::Test { written, input, .. } => {
                 writeln!(f, "{indent}Filter {written}")?;
+                input.explain(f, depth + 1, full_scan)
+            }
+            Plan::Compute { items, input } => {
+                let labels: Vec<String> = items
+                    .iter()
+                    .map(|(_, item)| item.label())
+                    .collect();
+                writeln!(f, "{indent}Project {}", labels.join(", "))?;
                 input.explain(f, depth + 1, full_scan)
             }
             Plan::Project { names, input, .. } => {
@@ -2817,6 +2934,35 @@ mod tests {
                 Err(Error::Arithmetic(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_select_list_can_compute_in_the_store_layer() {
+        let dir = TempDir::new();
+        let store = open(&dir, KeyOrder::Sorted);
+        fill(&store);
+        let found = exec(&store, "SELECT key, 2026 - year AS age WHERE key = 'c64'")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.columns, ["key", "age"]);
+        assert_eq!(sorted(&found), ["c64 44"]);
+        assert_eq!(
+            sorted(
+                &exec(&store, "SELECT DISTINCT year / 10 * 10 AS decade")
+                    .unwrap()
+                    .unwrap()
+            ),
+            ["1970", "1980"]
+        );
+        let Statement::Select(s) = parse("SELECT upper(maker) WHERE year = 1981").unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            plan(&s, &schema(), KeyOrder::Sorted)
+                .unwrap()
+                .to_string(),
+            "Project upper(maker)\n  Filter year = 1981\n    FullScan (fold: every row)\n"
+        );
     }
 
     #[test]

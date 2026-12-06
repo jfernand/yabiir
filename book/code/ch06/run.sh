@@ -38,5 +38,6 @@ q "INSERT INTO store VALUES ('amiga-' || 'a500', 'Commodore', 1980 + 5)"
 q "SELECT * WHERE key = 'amiga-a500'"
 q "UPDATE store SET year = year - 1 WHERE key = 'zx-spectrum' AND year % 2 = 1"
 q "SELECT key, maker WHERE length(maker) > 4 AND year < 1985" --sorted
+q "SELECT key, 2026 - year AS age, upper(maker) WHERE year < 1982" --sorted
 echo "\$ update-race DIR"; $B/update-race "$1/race"; echo
 echo "\$ move-crash DIR"; $B/move-crash "$1/crash"

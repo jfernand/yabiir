@@ -917,6 +917,7 @@ fn term(p: &mut Parser) -> Result<Term, ParseError> {
             Fields::Named(names) => !names
                 .iter()
                 .any(|n| qualified(n)),
+            Fields::Computed(_) => false,
         };
     match condition {
         None if one_table && conditions.is_empty() => {
@@ -3026,8 +3027,24 @@ impl<'a> Database<'a> {
         for predicate in &product.conditions {
             filters.push(self.filter(predicate, &columns, outer, ordered)?);
         }
+        let compute = match &product.fields {
+            Fields::Computed(items) => {
+                let mut computed = Vec::new();
+                for item in items {
+                    let (bound, domain) = item
+                        .expr
+                        .bind(&|n| {
+                            let i = resolve(&columns, n)?;
+                            Ok((i, columns[i].1))
+                        })?;
+                    computed.push((bound, item.clone(), domain));
+                }
+                Some(computed)
+            }
+            _ => None,
+        };
         let project = match &product.fields {
-            Fields::All => None,
+            Fields::All | Fields::Computed(_) => None,
             Fields::Named(names) => Some(
                 names
                     .iter()
@@ -3081,6 +3098,7 @@ impl<'a> Database<'a> {
             join,
             chain,
             project,
+            compute,
             distinct: product.distinct,
         })
     }
@@ -3120,6 +3138,14 @@ impl<'a> Database<'a> {
                 let width = plan
                     .columns
                     .len();
+                if plan
+                    .compute
+                    .is_some()
+                {
+                    return Err(Error::Expression(
+                        "an IN subquery returns an attribute, not an expression".into(),
+                    ));
+                }
                 let given = match &plan.project {
                     Some(project) => project.clone(),
                     None => (0..width).collect(),
@@ -3430,6 +3456,7 @@ impl<'a> Database<'a> {
         if let Some((others, semi)) = self.division(width, &own, &rest) {
             plan.filters = others;
             plan.project = None;
+            plan.compute = None;
             plan.distinct = false;
             return Filter::Exists {
                 negated,
@@ -3468,6 +3495,7 @@ impl<'a> Database<'a> {
         } else {
             plan.filters = rest;
             plan.project = None;
+            plan.compute = None;
             plan.distinct = false;
             Semi::Hash { own, probe }
         };
@@ -4191,6 +4219,17 @@ impl<'a> Database<'a> {
                         .collect()
                 })
                 .collect();
+        }
+        if let Some(items) = &plan.compute {
+            rows = rows
+                .into_iter()
+                .map(|row| {
+                    items
+                        .iter()
+                        .map(|(b, _, _)| b.eval(&row))
+                        .collect::<Result<Vec<Datum>, Error>>()
+                })
+                .collect::<Result<_, _>>()?;
         }
         if plan.distinct {
             let mut seen = std::collections::HashSet::new();
@@ -4982,6 +5021,25 @@ impl Leaf {
                     .clone())
                 })
                 .collect(),
+            Fields::Computed(items) => items
+                .iter()
+                .map(|item| {
+                    let (_, domain) = item
+                        .expr
+                        .bind(&|n| {
+                            let i = self
+                                .table
+                                .schema
+                                .index_of(n)?;
+                            Ok((i, columns[i].1))
+                        })?;
+                    Ok((
+                        item.name
+                            .clone(),
+                        domain,
+                    ))
+                })
+                .collect(),
         }
     }
 }
@@ -5173,6 +5231,9 @@ pub struct ProductPlan {
     /// joined in. `join` is then `Nested` and unused.
     chain: Option<Chain>,
     project: Option<Vec<usize>>,
+    /// The select list's expressions, in place of `project`: bound to the
+    /// product's attributes, as written, and the domain of each value.
+    compute: Option<Vec<(crate::expr::Bound, table::Item, Domain)>>,
     distinct: bool,
 }
 
@@ -5287,6 +5348,18 @@ impl ProductPlan {
     }
 
     fn attributes(&self) -> Vec<(String, Domain)> {
+        if let Some(items) = &self.compute {
+            return items
+                .iter()
+                .map(|(_, item, domain)| {
+                    (
+                        item.name
+                            .clone(),
+                        *domain,
+                    )
+                })
+                .collect();
+        }
         match &self.project {
             None => self
                 .columns
@@ -5422,6 +5495,10 @@ fn in_key_order(plan: &Plan) -> bool {
             in_key_order(input)
         }
         Plan::Project { indices, input, .. } => indices.first() == Some(&0) && in_key_order(input),
+        Plan::Compute { items, input } => {
+            matches!(items.first(), Some((crate::expr::Bound::Attribute(0), _)))
+                && in_key_order(input)
+        }
     }
 }
 
@@ -5561,6 +5638,14 @@ impl ProductPlan {
                 })
                 .collect();
             line(f, depth, format!("Project {}", names.join(", ")))?;
+            depth += 1;
+        }
+        if let Some(items) = &self.compute {
+            let labels: Vec<String> = items
+                .iter()
+                .map(|(_, item, _)| item.label())
+                .collect();
+            line(f, depth, format!("Project {}", labels.join(", ")))?;
             depth += 1;
         }
         let mut subqueries = Vec::new();
@@ -8570,6 +8655,80 @@ mod tests {
                 Err(Error::Arithmetic(_))
             ));
             assert_eq!(rows(&db, "SELECT key FROM computers").len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_select_list_can_compute() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            for text in [
+                "CREATE TABLE computers (maker TEXT, year INTEGER)",
+                "CREATE TABLE makers (since INTEGER)",
+                "CREATE TABLE ages (maker TEXT, age INTEGER)",
+                "INSERT INTO computers VALUES ('apple-ii', 'apple', 1977)",
+                "INSERT INTO computers VALUES ('c64', 'commodore', 1982)",
+                "INSERT INTO makers VALUES ('apple', 1976)",
+                "INSERT INTO makers VALUES ('commodore', 1954)",
+            ] {
+                run(&db, text).unwrap();
+            }
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT key, year + 1 AS next, upper(maker) FROM computers"
+                ),
+                vec!["apple-ii|1978|APPLE", "c64|1983|COMMODORE"]
+            );
+            let Outcome::Rows(found) =
+                run(&db, "SELECT year * 2, maker AS who FROM computers").unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(found.columns, ["year * 2", "who"]);
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT c.key, c.year - m.since AS after FROM computers c, makers m \
+                     WHERE c.maker = m.key"
+                ),
+                vec!["apple-ii|1", "c64|28"]
+            );
+            assert_eq!(
+                rows(&db, "SELECT DISTINCT year % 2 AS odd FROM computers"),
+                vec!["0", "1"]
+            );
+            // An answer with computed attributes is a relation like any
+            // other: it can be inserted, and read as a table.
+            run(
+                &db,
+                "INSERT INTO ages SELECT c.key, c.maker, c.year - m.since FROM computers c, makers m \
+                 WHERE c.maker = m.key",
+            )
+            .unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key, age FROM ages WHERE age > 10"),
+                vec!["c64|28"]
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT a.next FROM (SELECT year + 1 AS next FROM computers) AS a WHERE a.next > 1980"
+                ),
+                vec!["1983"]
+            );
+            let plan = plan_of(&db, "SELECT year + 1 AS next FROM computers");
+            assert!(plan.starts_with("Project year + 1 AS next"), "{plan}");
+            assert!(matches!(
+                run(&db, "SELECT year / (year - 1977) FROM computers"),
+                Err(Error::Arithmetic(_))
+            ));
+            assert!(matches!(
+                run(&db, "SELECT year || maker FROM computers"),
+                Err(Error::Expression(_))
+            ));
         }
     }
 

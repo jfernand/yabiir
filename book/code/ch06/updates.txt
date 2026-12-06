@@ -199,6 +199,17 @@ plan:
 (3 rows)
 rows visited: 6
 
+$ sql DIR "SELECT key, 2026 - year AS age, upper(maker) WHERE year < 1982" --sorted
+plan:
+  Project key, 2026 - year AS age, upper(maker)
+    Filter year < 1982
+      FullScan (fold: every row)
+ key      | age | upper(maker)
+----------+-----+--------------
+ apple-ii | 49  | APPLE, EARLY
+(1 row)
+rows visited: 6
+
 $ update-race DIR
 8 threads, 2000 increments each
                 expected   added   lost  retries

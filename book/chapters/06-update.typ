@@ -266,6 +266,21 @@ rows visited: 6
 The first still finds its row with one lookup. The second has no key to go by, so it reads every row
 and tests both parts on each.
 
+The select list takes expressions too. Each names its attribute in the answer: the name after `AS`,
+or the expression as written. The `Project` that computes them sits where a plain projection would:
+
+#output(title: "$ sql DIR \"SELECT key, 2026 - year AS age, upper(maker) WHERE year < 1982\" --sorted", size: 6.2pt)[```
+plan:
+  Project key, 2026 - year AS age, upper(maker)
+    Filter year < 1982
+      FullScan (fold: every row)
+ key      | age | upper(maker)
+----------+-----+--------------
+ apple-ii | 49  | APPLE, EARLY
+(1 row)
+rows visited: 6
+```]
+
 That's `UPDATE`: a read, a check that the read still holds, and an append.
 
 #takeaways(
@@ -276,13 +291,14 @@ That's `UPDATE`: a read, a check that the read still holds, and an append.
    the statement over.],
   [Retries need a random, growing wait, or the same writers keep colliding.],
   [Changing a key is a delete and an insert, in one batch, with a check that the new key is free.],
-  [An assignment can be any expression of the old row. Domains are checked before any row is read;
-   arithmetic that fails on a row stops the statement, and nothing is written.],
+  [An assignment, a `WHERE` and a select list can use any expression of the row. Domains are checked
+   before any row is read; arithmetic that fails on a row stops the statement, and nothing is
+   written.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 3
-// body: 48da2229e706
+// revision: 4
+// body: 94a620004c40
 // activity: 2026-11-22 | r1 | stage | yabiir | note | new chapter, not reviewed by the author
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

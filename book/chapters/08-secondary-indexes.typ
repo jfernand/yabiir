@@ -291,11 +291,11 @@ it. So `CREATE INDEX` takes three steps:
   row was read at. A row that changed in between is read again.
 + The catalog says `indexed`, and the planner starts to use it.
 
-The first step is safe because every write now checks, in its batch, that its table's row in the
-catalog has the version it had when the statement was planned. If it changed, the statement fails
-that check and is planned again, this time with the index. The check costs a `get` and a check per
-statement, and no write conflicts with another over it, since none of them writes the catalog row. A
-test plans an insert before `CREATE INDEX` and writes it after: it fails, and run again it writes its
+The first step is safe because every write checks, in its batch, that its table's row in the
+catalog has the version it had when the statement was planned, the check `ALTER TABLE` needs in
+@ch-tables. If it changed, the statement fails that check and is planned again, this time with the
+index. An entry names its attribute by the id `ALTER TABLE` gives it, not its position, so dropping
+another attribute leaves the entries right. A test plans an insert before `CREATE INDEX` and writes it after: it fails, and run again it writes its
 entry. Without the check, the insert goes in with no entry.
 
 If `CREATE INDEX` stops between steps, the catalog still says `indexing`. Writes keep the entries,
@@ -408,8 +408,8 @@ That's a secondary index: one more table, paid for on every write.
 
 // chapter-status:begin
 // stage: research-done
-// revision: 11
-// body: 413460c908e5
+// revision: 12
+// body: 8ed5604bad6c
 // activity: 2026-11-22 | r5 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r5 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r5 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

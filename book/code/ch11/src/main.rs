@@ -70,6 +70,10 @@ fn main() {
         Ok(Outcome::IndexDropped { table, attribute, entries }) => {
             println!("dropped the index on {table}.{attribute}: {entries} {}", if entries == 1 { "entry" } else { "entries" })
         }
+        Ok(Outcome::Altered { table, rewritten }) => match rewritten {
+            None => println!("altered {table}"),
+            Some(n) => println!("altered {table}, and wrote {n} {} again", rows_word(n)),
+        },
         Ok(Outcome::Dropped { table, rows }) => {
             println!("dropped table {table} and its {rows} {}", rows_word(rows))
         }

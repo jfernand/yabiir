@@ -79,6 +79,31 @@ pub enum Statement {
         table: String,
         attribute: String,
     },
+    /// `ALTER TABLE name change [REWRITE]`.
+    Alter {
+        table: String,
+        change: Alteration,
+        /// Whether every row is written again in the new layout now, and
+        /// not read through its old one.
+        rewrite: bool,
+    },
+}
+
+/// What `ALTER TABLE` changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Alteration {
+    /// `ADD [COLUMN] name domain DEFAULT literal`.
+    Add {
+        name: String,
+        domain: Domain,
+        default: Datum,
+    },
+    /// `DROP [COLUMN] name`.
+    Drop(String),
+    /// `RENAME [COLUMN] name TO new`.
+    Rename { from: String, to: String },
+    /// `ALTER [COLUMN] name TYPE domain`.
+    Type { name: String, domain: Domain },
 }
 
 /// `CREATE TABLE name (attributes)`.
@@ -270,6 +295,8 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
         Statement::Delete(table::delete(&mut p)?)
     } else if p.is_word("UPDATE") {
         Statement::Update(table::update(&mut p)?)
+    } else if p.is_word("ALTER") {
+        alter(&mut p)?
     } else if p.is_word("DROP") {
         let start = p.next;
         p.advance();
@@ -284,7 +311,7 @@ pub fn parse(text: &str) -> Result<Statement, ParseError> {
             Statement::Drop(table::name(&mut p, "a table")?.to_ascii_lowercase())
         }
     } else {
-        return Err(p.error("CREATE, SELECT, INSERT, DELETE, UPDATE or DROP"));
+        return Err(p.error("CREATE, SELECT, INSERT, DELETE, UPDATE, ALTER or DROP"));
     };
     end(&p)?;
     Ok(statement)
@@ -345,6 +372,7 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
         references,
         cascade,
         indexed,
+        ..
     } = attributes(p)?;
     if *p.peek() != Token::RightParen {
         return Err(p.error("',' or ')'"));
@@ -361,6 +389,63 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
         references,
         cascade,
         indexed,
+    })
+}
+
+/// `ALTER TABLE name change [REWRITE]`.
+fn alter(p: &mut Parser) -> Result<Statement, ParseError> {
+    p.expect_word("ALTER")?;
+    p.expect_word("TABLE")?;
+    let table = table::name(p, "a table")?.to_ascii_lowercase();
+    let column = |p: &mut Parser| -> Result<String, ParseError> {
+        if p.is_word("COLUMN") {
+            p.advance();
+        }
+        Ok(table::name(p, "an attribute")?.to_ascii_lowercase())
+    };
+    let change = if p.is_word("ADD") {
+        p.advance();
+        let name = column(p)?;
+        let domain = domain_word(p)?;
+        p.expect_word("DEFAULT")?;
+        let default = table::literal(p)?;
+        Alteration::Add {
+            name,
+            domain,
+            default,
+        }
+    } else if p.is_word("DROP") {
+        p.advance();
+        Alteration::Drop(column(p)?)
+    } else if p.is_word("RENAME") {
+        p.advance();
+        let from = column(p)?;
+        p.expect_word("TO")?;
+        let to = table::name(p, "an attribute")?.to_ascii_lowercase();
+        return Ok(Statement::Alter {
+            table,
+            change: Alteration::Rename { from, to },
+            rewrite: false,
+        });
+    } else if p.is_word("ALTER") {
+        p.advance();
+        let name = column(p)?;
+        p.expect_word("TYPE")?;
+        Alteration::Type {
+            name,
+            domain: domain_word(p)?,
+        }
+    } else {
+        return Err(p.error("ADD, DROP, RENAME or ALTER"));
+    };
+    let rewrite = p.is_word("REWRITE");
+    if rewrite {
+        p.advance();
+    }
+    Ok(Statement::Alter {
+        table,
+        change,
+        rewrite,
     })
 }
 
@@ -391,15 +476,49 @@ struct Attributes {
     references: Vec<(String, String)>,
     cascade: Vec<String>,
     indexed: Vec<(String, bool)>,
+    /// What only the catalog's text has, for an altered table.
+    history: Option<Recorded>,
 }
 
-fn attributes(p: &mut Parser) -> Result<Attributes, ParseError> {
+/// The layouts of an altered table, as its catalog text records them: each
+/// attribute's id and default, the layout rows are written in now, and the
+/// earlier ones rows may still be in.
+#[derive(Default)]
+struct Recorded {
+    ids: Vec<(String, i64)>,
+    defaults: Vec<(String, Datum)>,
+    current: u32,
+    earlier: Vec<(u32, Vec<(i64, Domain)>)>,
+}
+
+/// The attributes of `CREATE TABLE`, or of a row of the catalog when
+/// `catalog`, which can also give each attribute's id and default and the
+/// table's layouts: `ID n`, `DEFAULT literal`, and after the last attribute
+/// `LAYOUT n`, then `WAS m (id domain, …)` for each earlier layout.
+fn attributes_in(p: &mut Parser, catalog: bool) -> Result<Attributes, ParseError> {
     let mut out = Vec::new();
     let mut references = Vec::new();
     let mut cascade = Vec::new();
     let mut indexed = Vec::new();
+    let mut recorded = Recorded::default();
     loop {
         let (name, domain) = attribute(p)?;
+        if catalog && p.is_word("ID") {
+            p.advance();
+            let Token::Integer(n) = *p.peek() else {
+                return Err(p.error("an attribute's id"));
+            };
+            p.advance();
+            recorded
+                .ids
+                .push((name.clone(), n));
+        }
+        if catalog && p.is_word("DEFAULT") {
+            p.advance();
+            recorded
+                .defaults
+                .push((name.clone(), table::literal(p)?));
+        }
         for (word, complete) in [("INDEXED", true), ("INDEXING", false)] {
             if p.is_word(word) {
                 p.advance();
@@ -422,19 +541,71 @@ fn attributes(p: &mut Parser) -> Result<Attributes, ParseError> {
         }
         out.push((name, domain));
         if *p.peek() != Token::Comma {
+            let history = if catalog && p.is_word("LAYOUT") {
+                p.advance();
+                recorded.current = layout_number(p)?;
+                while p.is_word("WAS") {
+                    p.advance();
+                    let n = layout_number(p)?;
+                    if *p.peek() != Token::LeftParen {
+                        return Err(p.error("'('"));
+                    }
+                    p.advance();
+                    let mut stored = Vec::new();
+                    while *p.peek() != Token::RightParen {
+                        if !stored.is_empty() {
+                            if *p.peek() != Token::Comma {
+                                return Err(p.error("',' or ')'"));
+                            }
+                            p.advance();
+                        }
+                        let Token::Integer(id) = *p.peek() else {
+                            return Err(p.error("an attribute's id"));
+                        };
+                        p.advance();
+                        stored.push((id, domain_word(p)?));
+                    }
+                    p.advance();
+                    recorded
+                        .earlier
+                        .push((n, stored));
+                }
+                Some(recorded)
+            } else {
+                None
+            };
             return Ok(Attributes {
                 attributes: out,
                 references,
                 cascade,
                 indexed,
+                history,
             });
         }
         p.advance();
     }
 }
 
+fn attributes(p: &mut Parser) -> Result<Attributes, ParseError> {
+    attributes_in(p, false)
+}
+
+fn layout_number(p: &mut Parser) -> Result<u32, ParseError> {
+    match *p.peek() {
+        Token::Integer(n) if (0..=i64::from(u32::MAX)).contains(&n) => {
+            p.advance();
+            Ok(n as u32)
+        }
+        _ => Err(p.error("a layout's number")),
+    }
+}
+
 fn attribute(p: &mut Parser) -> Result<(String, Domain), ParseError> {
     let name = table::name(p, "an attribute")?.to_ascii_lowercase();
+    Ok((name, domain_word(p)?))
+}
+
+fn domain_word(p: &mut Parser) -> Result<Domain, ParseError> {
     let domain = if p.is_word("TEXT") {
         Domain::Text
     } else if p.is_word("INTEGER") {
@@ -443,7 +614,7 @@ fn attribute(p: &mut Parser) -> Result<(String, Domain), ParseError> {
         return Err(p.error("TEXT or INTEGER"));
     };
     p.advance();
-    Ok((name, domain))
+    Ok(domain)
 }
 
 /// `intersection {(UNION [ALL] | EXCEPT) intersection}`.
@@ -897,6 +1068,12 @@ pub enum Outcome {
         attribute: String,
         rows: usize,
     },
+    /// The table altered, and how many rows were written again in its new
+    /// layout, if the statement said `REWRITE`.
+    Altered {
+        table: String,
+        rewritten: Option<usize>,
+    },
     /// The index dropped, and how many entries went with it.
     IndexDropped {
         table: String,
@@ -932,6 +1109,20 @@ fn describe_table(table: &Table) -> String {
         .skip(1)
     {
         let mut part = describe(std::slice::from_ref(column));
+        if let Some(h) = &table
+            .schema
+            .history
+        {
+            let id = h.ids[i - 1];
+            part.push_str(&format!(" id {id}"));
+            if let Some((_, datum)) = h
+                .defaults
+                .iter()
+                .find(|(d, _)| *d == id)
+            {
+                part.push_str(&format!(" default {}", table::Sql(datum)));
+            }
+        }
         if table
             .indexed
             .contains(&i)
@@ -958,7 +1149,212 @@ fn describe_table(table: &Table) -> String {
         }
         parts.push(part);
     }
-    parts.join(", ")
+    let mut text = parts.join(", ");
+    if let Some(h) = &table
+        .schema
+        .history
+    {
+        text.push_str(&format!(" layout {}", h.current));
+        for (n, stored) in &h.earlier {
+            let fields: Vec<String> = stored
+                .iter()
+                .map(|(id, domain)| format!("{id} {}", domain_name(*domain)))
+                .collect();
+            text.push_str(&format!(" was {n} ({})", fields.join(", ")));
+        }
+    }
+    text
+}
+
+fn domain_name(domain: Domain) -> &'static str {
+    match domain {
+        Domain::Text => "text",
+        Domain::Integer => "integer",
+    }
+}
+
+/// `table` with `change` made, and the id of an attribute that went with
+/// index entries to delete. A change to the layout of rows makes the layout
+/// they're in now an earlier one, which they're still read through.
+fn altered(table: &Table, change: &Alteration) -> Result<(Table, Option<i64>), Error> {
+    let mut out = table.clone();
+    let mut columns = table
+        .schema
+        .columns
+        .clone();
+    let attribute = |name: &str| -> Result<usize, Error> {
+        let i = table
+            .schema
+            .index_of(name)?;
+        if i == 0 {
+            return Err(Error::KeyAltered(
+                table
+                    .name
+                    .clone(),
+            ));
+        }
+        Ok(i)
+    };
+    let free = |name: &str| -> Result<(), Error> {
+        if name == "key"
+            || table
+                .schema
+                .index_of(name)
+                .is_ok()
+        {
+            return Err(Error::RepeatedAttribute(name.into()));
+        }
+        Ok(())
+    };
+    if let Alteration::Rename { from, to } = change {
+        let i = attribute(from)?;
+        free(to)?;
+        columns[i].0 = to.clone();
+        out.schema
+            .columns = columns;
+        return Ok((out, None));
+    }
+    let mut h = table
+        .schema
+        .history
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(|| table::History {
+            ids: (1..columns.len() as i64).collect(),
+            defaults: Vec::new(),
+            current: 0,
+            earlier: Vec::new(),
+        });
+    // The layout rows are in now becomes an earlier one.
+    let stored: Vec<(i64, Domain)> = h
+        .ids
+        .iter()
+        .copied()
+        .zip(
+            columns[1..]
+                .iter()
+                .map(|(_, d)| *d),
+        )
+        .collect();
+    let next = h
+        .earlier
+        .iter()
+        .map(|(n, _)| *n)
+        .chain([h.current])
+        .max()
+        .unwrap_or(0)
+        + 1;
+    h.earlier
+        .push((h.current, stored));
+    h.current = next;
+    let mut gone = None;
+    match change {
+        Alteration::Rename { .. } => unreachable!("handled above"),
+        Alteration::Add {
+            name,
+            domain,
+            default,
+        } => {
+            free(name)?;
+            if default.domain() != *domain {
+                return Err(Error::Domain {
+                    field: name.clone(),
+                    domain: *domain,
+                    found: table::Sql(default).to_string(),
+                });
+            }
+            let id = h
+                .earlier
+                .iter()
+                .flat_map(|(_, stored)| {
+                    stored
+                        .iter()
+                        .map(|(id, _)| *id)
+                })
+                .chain(
+                    h.ids
+                        .iter()
+                        .copied(),
+                )
+                .max()
+                .unwrap_or(0)
+                + 1;
+            columns.push((name.clone(), *domain));
+            h.ids
+                .push(id);
+            h.defaults
+                .push((id, default.clone()));
+        }
+        Alteration::Drop(name) => {
+            let i = attribute(name)?;
+            if columns.len() == 2 {
+                return Err(Error::LastAttribute(
+                    table
+                        .name
+                        .clone(),
+                ));
+            }
+            let id = h.ids[i - 1];
+            if table
+                .kept()
+                .contains(&i)
+            {
+                gone = Some(id);
+            }
+            columns.remove(i);
+            h.ids
+                .remove(i - 1);
+            h.defaults
+                .retain(|(d, _)| *d != id);
+            // Positions after the one that went move down one.
+            let shift = |j: usize| if j > i { j - 1 } else { j };
+            out.references = table
+                .references
+                .iter()
+                .filter(|(j, _)| *j != i)
+                .map(|(j, t)| (shift(*j), t.clone()))
+                .collect();
+            for (list, from) in [
+                (&mut out.cascade, &table.cascade),
+                (&mut out.indexed, &table.indexed),
+                (&mut out.building, &table.building),
+            ] {
+                *list = from
+                    .iter()
+                    .filter(|j| **j != i)
+                    .map(|j| shift(*j))
+                    .collect();
+            }
+        }
+        Alteration::Type { name, domain } => {
+            let i = attribute(name)?;
+            if table
+                .kept()
+                .contains(&i)
+            {
+                return Err(Error::IndexedAttribute(format!("{}.{name}", table.name)));
+            }
+            if columns[i].1 == *domain {
+                return Ok((table.clone(), None));
+            }
+            columns[i].1 = *domain;
+            let id = h.ids[i - 1];
+            for (d, datum) in &mut h.defaults {
+                if *d == id {
+                    *datum = table::convert(datum, *domain).ok_or_else(|| Error::Domain {
+                        field: name.clone(),
+                        domain: *domain,
+                        found: table::Sql(datum).to_string(),
+                    })?;
+                }
+            }
+        }
+    }
+    out.schema = Schema {
+        columns,
+        history: Some(Box::new(h)),
+    };
+    Ok((out, gone))
 }
 
 /// A table, from its row in the catalog.
@@ -972,9 +1368,37 @@ fn table_from_row(name: String, id: i64, text: &str, version: u64) -> Result<Tab
         references,
         cascade,
         indexed,
-    } = attributes(&mut p)?;
+        history,
+    } = attributes_in(&mut p, true)?;
     end(&p)?;
-    let schema = schema_of(&attributes)?;
+    let mut schema = schema_of(&attributes)?;
+    if let Some(recorded) = history {
+        let mut ids = Vec::new();
+        for (name, _) in &attributes {
+            let Some((_, id)) = recorded
+                .ids
+                .iter()
+                .find(|(n, _)| n == name)
+            else {
+                return Err(Error::BadRecord {
+                    key: name.clone(),
+                    why: "an altered table's attribute without an id".into(),
+                });
+            };
+            ids.push(*id);
+        }
+        let defaults = recorded
+            .defaults
+            .into_iter()
+            .map(|(name, datum)| Ok((ids[schema.index_of(&name)? - 1], datum)))
+            .collect::<Result<_, Error>>()?;
+        schema.history = Some(Box::new(table::History {
+            ids,
+            defaults,
+            current: recorded.current,
+            earlier: recorded.earlier,
+        }));
+    }
     let references = references
         .into_iter()
         .map(|(attribute, target)| Ok((schema.index_of(&attribute)?, target)))
@@ -1495,7 +1919,14 @@ impl<'a> Database<'a> {
                         cond: Cond::Version(current.version),
                     });
                     batch.push(Op::Put {
-                        key: index_entry(table.id, i, &row[i], k),
+                        key: index_entry(
+                            table.id,
+                            table
+                                .schema
+                                .id_of(i),
+                            &row[i],
+                            k,
+                        ),
                         value: Vec::new(),
                     });
                 }
@@ -1540,6 +1971,228 @@ impl<'a> Database<'a> {
             Ok(true)
         })?;
         Ok(count)
+    }
+
+    /// Alter a table. The catalog row changes in one batch, with a check of
+    /// the version read: from then on every write is in the new layout,
+    /// and a write planned before fails its check of the catalog row. The
+    /// rows stay as they are, each read through the layout it was written
+    /// in, unless `rewrite`: then each row in an earlier layout is written
+    /// again, a page at a time, each row with a check of the version it was
+    /// read at, and last the catalog forgets the layouts no row is in. A
+    /// change of domain first reads every row, to check its value converts,
+    /// and the catalog's batch checks each of those rows too. Dropping an
+    /// attribute takes its index entries, as `DROP INDEX` does.
+    pub fn alter_table(
+        &self,
+        name: &str,
+        change: &Alteration,
+        rewrite: bool,
+    ) -> Result<Option<usize>, Error> {
+        let key = self.catalog_key(&name.to_ascii_lowercase());
+        let mut done = None;
+        for attempt in 0..WRITE_ATTEMPTS {
+            let table = self.writable(name)?;
+            let (altered, gone) = altered(&table, change)?;
+            let mut batch = vec![Op::Check {
+                key: key.clone(),
+                cond: Cond::Version(table.version),
+            }];
+            if let Alteration::Type { name, domain } = change {
+                let i = table
+                    .schema
+                    .index_of(name)?;
+                let extent = self.extent(&table);
+                for stored in self.stored_keys(table.id)? {
+                    let Some(current) = self
+                        .store
+                        .get_versioned(&stored)?
+                    else {
+                        continue;
+                    };
+                    let row = extent.row(&table.schema, &stored, &current.value)?;
+                    if table::convert(&row[i], *domain).is_none() {
+                        return Err(Error::Domain {
+                            field: name.clone(),
+                            domain: *domain,
+                            found: table::Sql(&row[i]).to_string(),
+                        });
+                    }
+                    batch.push(Op::Check {
+                        key: stored,
+                        cond: Cond::Version(current.version),
+                    });
+                }
+            }
+            batch.push(self.catalog_row(&altered)?);
+            match self
+                .store
+                .write_batch(batch)
+                .wait()
+            {
+                Ok(_) => {
+                    done = Some((altered, gone));
+                    break;
+                }
+                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let Some((table, gone)) = done else {
+            return Err(Error::TooManyConflicts(WRITE_ATTEMPTS));
+        };
+        if let Some(id) = gone {
+            // The entries of the attribute that went, if it had any.
+            self.delete_entries(&key, &table, id)?;
+        }
+        if !rewrite {
+            return Ok(None);
+        }
+        let Some(current) = table
+            .schema
+            .history
+            .as_ref()
+            .map(|h| h.current)
+        else {
+            return Ok(Some(0));
+        };
+        let extent = self.extent(&table);
+        let rows = self.stored_keys(table.id)?;
+        let mut rewritten = 0;
+        for page in rows.chunks(DROP_PAGE) {
+            let mut written = false;
+            for attempt in 0..WRITE_ATTEMPTS {
+                let mut batch = Vec::new();
+                for stored in page {
+                    let Some(now) = self
+                        .store
+                        .get_versioned(stored)?
+                    else {
+                        continue;
+                    };
+                    if Schema::layout_of(&now.value) == current {
+                        continue;
+                    }
+                    let row = extent.row(&table.schema, stored, &now.value)?;
+                    batch.push(Op::Check {
+                        key: stored.clone(),
+                        cond: Cond::Version(now.version),
+                    });
+                    batch.push(Op::Put {
+                        key: stored.clone(),
+                        value: table
+                            .schema
+                            .encode(&row[1..]),
+                    });
+                }
+                let n = batch.len() / 2;
+                if n == 0 {
+                    written = true;
+                    break;
+                }
+                match self
+                    .store
+                    .write_batch(batch)
+                    .wait()
+                {
+                    Ok(_) => {
+                        rewritten += n;
+                        written = true;
+                        break;
+                    }
+                    Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if !written {
+                return Err(Error::TooManyConflicts(WRITE_ATTEMPTS));
+            }
+        }
+        // No row is in a layout before this one now: every write since the
+        // catalog changed is in this one or a later one.
+        for attempt in 0..WRITE_ATTEMPTS {
+            let mut table = self.writable(name)?;
+            let Some(h) = table
+                .schema
+                .history
+                .as_mut()
+            else {
+                return Ok(Some(rewritten));
+            };
+            let before = h
+                .earlier
+                .len();
+            h.earlier
+                .retain(|(n, _)| *n >= current);
+            if h.earlier
+                .len()
+                == before
+            {
+                return Ok(Some(rewritten));
+            }
+            let batch = vec![
+                Op::Check {
+                    key: key.clone(),
+                    cond: Cond::Version(table.version),
+                },
+                self.catalog_row(&table)?,
+            ];
+            match self
+                .store
+                .write_batch(batch)
+                .wait()
+            {
+                Ok(_) => return Ok(Some(rewritten)),
+                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+    }
+
+    /// Delete the index entries of the attribute with id `attribute` of
+    /// `table`, a page at a time, each page with a check that the catalog
+    /// row, at `key`, is the one read after the attribute's index went: a
+    /// statement that changes it in between stops the deletion, and an
+    /// entry left over costs an index scan a read, never a wrong row. How
+    /// many went.
+    fn delete_entries(&self, key: &[u8], table: &Table, attribute: i64) -> Result<usize, Error> {
+        let Some(version) = self
+            .store
+            .get_versioned(key)?
+            .map(|v| v.version)
+        else {
+            return Err(Error::UnknownTable(
+                table
+                    .name
+                    .clone(),
+            ));
+        };
+        let entries = self.stored_keys_under(&encode_key(&[
+            Datum::Integer(index_id(table.id)),
+            Datum::Integer(attribute),
+        ]))?;
+        let mut gone = 0;
+        for page in entries.chunks(DROP_PAGE) {
+            let mut batch = vec![Op::Check {
+                key: key.to_vec(),
+                cond: Cond::Version(version),
+            }];
+            batch.extend(
+                page.iter()
+                    .map(|key| Op::Delete { key: key.clone() }),
+            );
+            match self
+                .store
+                .write_batch(batch)
+                .wait()
+            {
+                Ok(_) => gone += page.len(),
+                Err(yabiir::Error::ConditionFailed { .. }) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(gone)
     }
 
     /// Drop the index on `attribute` of `table`, complete or being built.
@@ -1619,38 +2272,13 @@ impl<'a> Database<'a> {
         let Some((table, i)) = written else {
             return Err(Error::TooManyConflicts(WRITE_ATTEMPTS));
         };
-        let Some(version) = self
-            .store
-            .get_versioned(&key)?
-            .map(|v| v.version)
-        else {
-            return Err(Error::UnknownTable(table.name));
-        };
-        let entries = self.stored_keys_under(&encode_key(&[
-            Datum::Integer(index_id(table.id)),
-            Datum::Integer(i as i64),
-        ]))?;
-        let mut gone = 0;
-        for page in entries.chunks(DROP_PAGE) {
-            let mut batch = vec![Op::Check {
-                key: key.clone(),
-                cond: Cond::Version(version),
-            }];
-            batch.extend(
-                page.iter()
-                    .map(|key| Op::Delete { key: key.clone() }),
-            );
-            match self
-                .store
-                .write_batch(batch)
-                .wait()
-            {
-                Ok(_) => gone += page.len(),
-                Err(yabiir::Error::ConditionFailed { .. }) => break,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(gone)
+        self.delete_entries(
+            &key,
+            &table,
+            table
+                .schema
+                .id_of(i),
+        )
     }
 
     /// `plan`, a plan of `table`, reading the index of one of its tests
@@ -1722,7 +2350,13 @@ impl<'a> Database<'a> {
             .enumerate()
             .filter(|(_, (i, _, _))| table.readable(*i))
             .filter_map(|(k, (i, _, test))| {
-                let (low, high) = index_range(table.id, *i, test)?;
+                let (low, high) = index_range(
+                    table.id,
+                    table
+                        .schema
+                        .id_of(*i),
+                    test,
+                )?;
                 let n = self
                     .store
                     .count(
@@ -2197,7 +2831,10 @@ impl<'a> Database<'a> {
             table: Table {
                 name: name.to_string(),
                 id: -1,
-                schema: Schema { columns },
+                schema: Schema {
+                    columns,
+                    history: None,
+                },
                 references: Vec::new(),
                 cascade: Vec::new(),
                 indexed: Vec::new(),
@@ -3850,6 +4487,14 @@ impl<'a> Database<'a> {
 
     fn run_once(&self, statement: &Statement) -> Result<Outcome, Error> {
         Ok(match statement {
+            Statement::Alter {
+                table,
+                change,
+                rewrite,
+            } => Outcome::Altered {
+                rewritten: self.alter_table(table, change, *rewrite)?,
+                table: table.clone(),
+            },
             Statement::DropIndex { table, attribute } => Outcome::IndexDropped {
                 entries: self.drop_index(table, attribute)?,
                 table: table.clone(),
@@ -3943,7 +4588,11 @@ impl Constraints<'_, '_> {
             // entry, if the row names itself, is one of them.
             let prefix = encode_key(&[
                 Datum::Integer(index_id(other.id)),
-                Datum::Integer(i as i64),
+                Datum::Integer(
+                    other
+                        .schema
+                        .id_of(i),
+                ),
                 Datum::Text(key.into()),
             ]);
             let (start, end) = prefix_range(&prefix);
@@ -4074,7 +4723,9 @@ impl Guard for Constraints<'_, '_> {
                 index_entry(
                     self.table
                         .id,
-                    *i,
+                    self.table
+                        .schema
+                        .id_of(*i),
                     &row[*i],
                     &text(row, 0),
                 )
@@ -5365,7 +6016,7 @@ mod tests {
             ),
             (
                 "DELETE FROM tables",
-                "tables is written only by CREATE and DROP statements",
+                "tables is written only by CREATE, ALTER and DROP statements",
             ),
             (
                 "SELECT key FROM computers UNION SELECT year FROM consoles",
@@ -7145,7 +7796,14 @@ mod tests {
         let table = db
             .table(table)
             .unwrap();
-        let prefix = encode_key(&[Datum::Integer(index_id(table.id)), Datum::Integer(i as i64)]);
+        let prefix = encode_key(&[
+            Datum::Integer(index_id(table.id)),
+            Datum::Integer(
+                table
+                    .schema
+                    .id_of(i),
+            ),
+        ]);
         let mut entries: Vec<String> = store
             .list_keys()
             .unwrap()
@@ -7414,6 +8072,294 @@ mod tests {
             let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
             assert_eq!(entries, rows_now);
             assert_eq!(rows_now.len(), 60);
+        }
+    }
+
+    #[test]
+    fn alter_table_reads_old_rows_through_their_layout_or_rewrites_them() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+            run(
+                &db,
+                "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)",
+            )
+            .unwrap();
+            run(&db, "INSERT INTO makers VALUES ('apple', 1976)").unwrap();
+            run(&db, "INSERT INTO makers VALUES ('acorn', 1978)").unwrap();
+            for n in 0..30i64 {
+                let maker = if n % 2 == 0 { "apple" } else { "acorn" };
+                run(
+                    &db,
+                    &format!(
+                        "INSERT INTO computers VALUES ('k{n:02}', '{maker}', {})",
+                        1970 + n
+                    ),
+                )
+                .unwrap();
+            }
+            run(&db, "CREATE INDEX ON computers (year)").unwrap();
+            let computers = db
+                .table("computers")
+                .unwrap();
+            let k00 = db
+                .extent(&computers)
+                .key("k00");
+            let before = store
+                .get(&k00)
+                .unwrap()
+                .unwrap();
+            // Lazily: the rows stay as they are, and read with the default.
+            assert!(matches!(
+                run(&db, "ALTER TABLE computers ADD price INTEGER DEFAULT 0").unwrap(),
+                Outcome::Altered {
+                    rewritten: None,
+                    ..
+                }
+            ));
+            assert_eq!(
+                store
+                    .get(&k00)
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+            assert_eq!(
+                rows(&db, "SELECT attributes FROM tables WHERE key = 'computers'"),
+                [
+                    "maker text id 1 references makers, year integer id 2 indexed, \
+                  price integer id 3 default 0 layout 1 was 0 (1 text, 2 integer)"
+                ]
+            );
+            assert_eq!(
+                rows(&db, "SELECT key, price FROM computers WHERE key = 'k00'"),
+                ["k00|0"]
+            );
+            // A write planned before the change finds the catalog changed.
+            let Statement::Insert(late) =
+                parse("INSERT INTO computers VALUES ('late', 'apple', 1999)").unwrap()
+            else {
+                unreachable!()
+            };
+            assert!(matches!(
+                table::insert_in(
+                    &late.values,
+                    &computers.schema,
+                    db.extent(&computers),
+                    &db.guard(&computers)
+                        .unwrap()
+                ),
+                Err(Error::CatalogChanged(_))
+            ));
+            run(
+                &db,
+                "INSERT INTO computers VALUES ('k30', 'apple', 2000, 1299)",
+            )
+            .unwrap();
+            run(&db, "UPDATE computers SET price = 499 WHERE key = 'k01'").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key, price FROM computers WHERE price > 0"),
+                ["k01|499", "k30|1299"]
+            );
+            // A rename changes only the catalog; the index stays.
+            run(&db, "ALTER TABLE computers RENAME COLUMN year TO released").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key FROM computers WHERE released = 1982"),
+                ["k12"]
+            );
+            let plan = plan_of(&db, "SELECT key FROM computers WHERE released = 1982");
+            assert_eq!(
+                plan.contains("IndexScan"),
+                order == KeyOrder::Sorted,
+                "{plan}"
+            );
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
+            assert_eq!(entries, rows_now);
+            // A change of domain converts every value, old rows' too.
+            run(&db, "ALTER TABLE computers ALTER price TYPE TEXT").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key, price FROM computers WHERE price <> '0'"),
+                ["k01|499", "k30|1299"]
+            );
+            run(&db, "UPDATE computers SET price = 'n/a' WHERE key = 'k02'").unwrap();
+            assert!(matches!(
+                run(&db, "ALTER TABLE computers ALTER price TYPE INTEGER"),
+                Err(Error::Domain { .. })
+            ));
+            assert!(matches!(
+                run(&db, "ALTER TABLE computers ALTER released TYPE TEXT"),
+                Err(Error::IndexedAttribute(_))
+            ));
+            // Dropping a foreign key takes its entries, and the constraint.
+            let maker = encode_key(&[Datum::Integer(index_id(computers.id)), Datum::Integer(1)]);
+            run(&db, "ALTER TABLE computers DROP maker").unwrap();
+            assert!(
+                !store
+                    .list_keys()
+                    .unwrap()
+                    .iter()
+                    .any(|k| k.starts_with(&maker))
+            );
+            run(&db, "DELETE FROM makers WHERE key = 'apple'").unwrap();
+            // The index on released is attribute 1 now, and its entries,
+            // named by id, are all still there.
+            let table = db
+                .table("computers")
+                .unwrap();
+            assert_eq!(table.indexed, [1]);
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 1);
+            assert_eq!(entries, rows_now);
+            assert_eq!(rows_now.len(), 31);
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT key FROM computers WHERE released BETWEEN 1981 AND 1982"
+                ),
+                ["k11", "k12"]
+            );
+            // Rewritten: every row in the layout of now, and the catalog
+            // forgets the others.
+            let Outcome::Altered { rewritten, .. } = run(
+                &db,
+                "ALTER TABLE computers ADD colour TEXT DEFAULT 'beige' REWRITE",
+            )
+            .unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(rewritten, Some(31));
+            let text = rows(&db, "SELECT attributes FROM tables WHERE key = 'computers'");
+            assert!(!text[0].contains(" was "), "{text:?}");
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT key, released, price, colour FROM computers WHERE key = 'k01'"
+                ),
+                ["k01|1971|499|beige"]
+            );
+            let Outcome::Altered { rewritten, .. } =
+                run(&db, "ALTER TABLE computers DROP colour REWRITE").unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(rewritten, Some(31));
+            // It all reads the same from a new handle.
+            let again = Database::open(&store).unwrap();
+            assert_eq!(
+                rows(&again, "SELECT * FROM computers WHERE key = 'k02'"),
+                ["k02|1972|n/a"]
+            );
+            for (text, refused) in [
+                ("ALTER TABLE computers DROP key", "key"),
+                ("ALTER TABLE computers RENAME price TO released", "repeat"),
+                (
+                    "ALTER TABLE computers ADD price INTEGER DEFAULT 1",
+                    "repeat",
+                ),
+                (
+                    "ALTER TABLE computers ADD extra INTEGER DEFAULT 'x'",
+                    "domain",
+                ),
+            ] {
+                let e = run(&db, text).unwrap_err();
+                let ok = match refused {
+                    "key" => matches!(e, Error::KeyAltered(_)),
+                    "repeat" => matches!(e, Error::RepeatedAttribute(_)),
+                    _ => matches!(e, Error::Domain { .. }),
+                };
+                assert!(ok, "{text}: {e}");
+            }
+            run(&db, "ALTER TABLE computers DROP price").unwrap();
+            assert!(matches!(
+                run(&db, "ALTER TABLE computers DROP released"),
+                Err(Error::LastAttribute(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_rewrite_while_rows_change_leaves_every_row_in_the_new_layout() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE computers (year INTEGER)").unwrap();
+            const N: i64 = 3000;
+            for n in 0..N {
+                run(
+                    &db,
+                    &format!("INSERT INTO computers VALUES ('k{n:04}', {n})"),
+                )
+                .unwrap();
+            }
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let changed = std::thread::scope(|s| {
+                let updater = s.spawn(|| {
+                    let mut changed = std::collections::BTreeMap::new();
+                    let mut n = 0i64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let k = (n * 7919) % N;
+                        run(
+                            &db,
+                            &format!("UPDATE computers SET year = {} WHERE key = 'k{k:04}'", -n),
+                        )
+                        .unwrap();
+                        changed.insert(k, -n);
+                        n += 1;
+                    }
+                    changed
+                });
+                run(
+                    &db,
+                    "ALTER TABLE computers ADD colour TEXT DEFAULT 'beige' REWRITE",
+                )
+                .unwrap();
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                updater
+                    .join()
+                    .unwrap()
+            });
+            let table = db
+                .table("computers")
+                .unwrap();
+            let current = table
+                .schema
+                .history
+                .as_ref()
+                .unwrap()
+                .current;
+            assert!(
+                table
+                    .schema
+                    .history
+                    .as_ref()
+                    .unwrap()
+                    .earlier
+                    .is_empty()
+            );
+            for stored in db
+                .stored_keys(table.id)
+                .unwrap()
+            {
+                let value = store
+                    .get(&stored)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(Schema::layout_of(&value), current);
+            }
+            let found = rows(&db, "SELECT key, year, colour FROM computers");
+            assert_eq!(found.len(), N as usize);
+            for (n, row) in found
+                .iter()
+                .enumerate()
+            {
+                let year = changed
+                    .get(&(n as i64))
+                    .copied()
+                    .unwrap_or(n as i64);
+                assert_eq!(row, &format!("k{n:04}|{year}|beige"));
+            }
         }
     }
 

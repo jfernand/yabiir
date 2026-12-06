@@ -102,7 +102,9 @@ Twenty-two bytes. `02` is the tag for text, `08 00 00 00` its length, and the ne
 Strictly, the schema makes the tags redundant: it already says the first field is text. They're there
 for the day the schema is wrong. Decoding requires one datum per attribute, each with the tag its
 domain expects, and no bytes left over, so a value written under another schema, or one of Chapter
-0's bare `1982`s, is an error and never a row with a nonsense year.
+0's bare `1982`s, is an error and never a row with a nonsense year. A schema that changes on purpose
+leaves rows written under the old one; @ch-tables's `ALTER TABLE` records, with each row written
+after a change, which layout it's in.
 
 == INSERT
 
@@ -356,13 +358,10 @@ makes `INSERT` mean what it says. The engine underneath still stores a key and a
   [Measured: reading a record costs about fourteen times as much as decoding it.],
 )
 
-#todo(
-  [What happens to stored rows when a schema changes.],
-)
 // chapter-status:begin
 // stage: research-done
-// revision: 3
-// body: 49d1451a6edc
+// revision: 4
+// body: f9aa74cf6415
 // activity: 2026-11-22 | r1 | stage | yabiir | note | migrated from Incipient; text complete, not reviewed by the author
 // activity: 2026-11-23 | r1 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

@@ -150,8 +150,9 @@ plan:
 inserted 1 row
 ```]
 
-In SQL the list can leave attributes out, and they get their default or `NULL`. yabiir-sql has
-neither, so the list has to name every attribute, the key too:
+In SQL the list can leave attributes out, and they get their default or `NULL`. yabiir-sql has no
+`NULL`, and only an attribute `ALTER TABLE` added has a default, for the rows written before it. So
+the list has to name every attribute, the key too:
 
 #output(title: "$ sql DIR \"INSERT INTO makers (key) SELECT maker FROM computers\"", size: 6.8pt)[```
 error: the list of attributes leaves out since, and there's no NULL to put in it

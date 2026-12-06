@@ -74,7 +74,7 @@ $ sql DIR "INSERT INTO consoles VALUES ('c64', 'commodore', 1990)"
 inserted 1 row
 
 $ sql DIR "INSERT INTO tables VALUES ('games', 3, 'title text')"
-error: tables is written only by CREATE and DROP statements
+error: tables is written only by CREATE, ALTER and DROP statements
 
 $ sql DIR "SELECT * FROM consoles"
 plan:
@@ -308,7 +308,7 @@ $ sql DIR "SELECT * FROM notes"
 error: no table named notes
 
 $ sql DIR "DROP TABLE tables"
-error: tables is written only by CREATE and DROP statements
+error: tables is written only by CREATE, ALTER and DROP statements
 
 $ sql DIR "SELECT * FROM tables"
 plan:
@@ -321,6 +321,79 @@ plan:
  tables    | 0  | id integer, attributes text
 (3 rows)
 rows visited: 14
+
+$ sql DIR "ALTER TABLE computers ADD price INTEGER DEFAULT 0"
+altered computers
+
+$ sql DIR "SELECT attributes FROM tables WHERE key = 'computers'"
+plan:
+  From tables (table 0)
+    Project attributes
+      Get 'computers' (get: one lookup)
+ attributes
+-----------------------------------------------------------------------------------------------------
+ maker text id 1, year integer id 2, price integer id 3 default 0 layout 1 was 0 (1 text, 2 integer)
+(1 row)
+rows visited: 1
+
+$ sql DIR "SELECT key, price FROM computers WHERE year = 1982"
+plan:
+  From computers (table 1)
+    Project key, price
+      Filter year = 1982
+        FullScan (fold: every row of every table)
+ key         | price
+-------------+-------
+ c64         | 0
+ zx-spectrum | 0
+(2 rows)
+rows visited: 14
+
+$ sql DIR "INSERT INTO computers VALUES ('amiga', 'commodore', 1985, 699)"
+inserted 1 row
+
+$ dump-tail DIR 44
+02 61 6d 69 67 61 00 fe 01 00 00 00 02 09 00 00  .amiga..........
+00 63 6f 6d 6d 6f 64 6f 72 65 01 c1 07 00 00 00  .commodore......
+00 00 00 01 bb 02 00 00 00 00 00 00              ............
+(44 bytes)
+
+$ sql DIR "ALTER TABLE computers RENAME year TO released"
+altered computers
+
+$ sql DIR "ALTER TABLE computers ALTER price TYPE TEXT"
+altered computers
+
+$ sql DIR "SELECT key, released, price FROM computers WHERE released > 1981"
+plan:
+  From computers (table 1)
+    Project key, released, price
+      Filter released > 1981
+        FullScan (fold: every row of every table)
+ key         | released | price
+-------------+----------+-------
+ c64         | 1982     | 0
+ zx-spectrum | 1982     | 0
+ amiga       | 1985     | 699
+(3 rows)
+rows visited: 15
+
+$ sql DIR "ALTER TABLE computers DROP price REWRITE"
+altered computers, and wrote 7 rows again
+
+$ sql DIR "SELECT attributes FROM tables WHERE key = 'computers'"
+plan:
+  From tables (table 0)
+    Project attributes
+      Get 'computers' (get: one lookup)
+ attributes
+-------------------------------------------------
+ maker text id 1, released integer id 2 layout 3
+(1 row)
+rows visited: 1
+
+$ sql DIR "ALTER TABLE computers DROP key"
+error: the key of computers can't be altered
 
 $ create-race DIR
 8 threads, 250 tables each

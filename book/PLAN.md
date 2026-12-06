@@ -354,3 +354,14 @@ an extension, with grouping defined over sets so it doesn't smuggle bags back in
 - Ch12 `touch-conflicts`: one shared maker with the touch stays at ~142k inserts/s with 0.87
   retries/insert at 8 writers; existence check reaches ~210k. Retries counted by the hidden
   `table::retries()`.
+
+## Schema changes (2026-12-05)
+
+- `ALTER TABLE t ADD a domain DEFAULT lit | DROP a | RENAME a TO b | ALTER a TYPE domain [REWRITE]`.
+  Lazy by default: attributes get stable ids, the catalog records `layout n` and `was m (id domain, …)`
+  for earlier layouts, and a row written after the first change starts `fe` + u32 layout. Old rows read
+  through their layout (defaults for missing ids, conversion for changed domains). `REWRITE` re-encodes
+  rows in earlier layouts page by page with version checks, then drops the `was` clauses. Index entries
+  are named by attribute id. Not yet: table rename, ADD with REFERENCES/INDEXED, TYPE on an indexed
+  attribute, INSERT using defaults.
+

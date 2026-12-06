@@ -206,7 +206,7 @@ CREATE TABLE games (title TEXT, title INTEGER)
 error: there is already an attribute title
 
 INSERT INTO tables VALUES ('games', 3, 'title text')
-error: tables is written only by CREATE and DROP statements
+error: tables is written only by CREATE, ALTER and DROP statements
 
 SELECT * FROM games
 error: no table named games
@@ -214,9 +214,8 @@ error: no table named games
 
 An `INSERT` into the catalog would describe a table without giving it an id from the counter, and an
 `UPDATE` could change the attributes of a table whose rows are already written in the old ones. So
-`tables` can be read by any statement and written only by `CREATE TABLE`, by `DROP TABLE`, below,
-and by the `CREATE INDEX` of @ch-secondary. There is no `ALTER TABLE`: a table's rows are written in its attributes, and changing them
-means rewriting every row or keeping, with each row, the attributes it was written in.
+`tables` can be read by any statement and written only by `CREATE TABLE`, by `DROP TABLE` and
+`ALTER TABLE`, below, and by the `CREATE INDEX` and `DROP INDEX` of @ch-secondary.
 
 The `attributes` field is a list, stored as text, and a relation in first normal form wouldn't hold
 one. The relational way is a second catalog table with one row per attribute, whose key is the pair
@@ -262,6 +261,126 @@ its check, scans the catalog again, and finds the new table; a drop that went in
 create's check. In a test that starts the create a little later each round, each of the two
 statements won some rounds and both never did. Without the rewrite, both won the first round. The
 rewrite costs no concurrency: two `CREATE TABLE`s already conflict on the counter.
+
+=== Changing a table
+
+A row holds its attributes in order, each with its tag, as in @ch-attributes, and nothing says which
+attribute is which. Change a table's attributes and its rows are still in the old ones. There are two
+ways out: write every row again in the new attributes, or record with each row which attributes it
+was written in, and translate it when it's read. `ALTER TABLE` does the second, and the first if the
+statement ends in `REWRITE`. Adding an attribute needs a value for the rows already there, since
+there's no `NULL`:
+
+#output(title: "$ sql DIR \"…\"", size: 6.2pt)[```
+ALTER TABLE computers ADD price INTEGER DEFAULT 0
+altered computers
+
+SELECT attributes FROM tables WHERE key = 'computers'
+plan:
+  From tables (table 0)
+    Project attributes
+      Get 'computers' (get: one lookup)
+ attributes
+-----------------------------------------------------------------------------------------------------
+ maker text id 1, year integer id 2, price integer id 3 default 0 layout 1 was 0 (1 text, 2 integer)
+(1 row)
+rows visited: 1
+
+SELECT key, price FROM computers WHERE year = 1982
+plan:
+  From computers (table 1)
+    Project key, price
+      Filter year = 1982
+        FullScan (fold: every row of every table)
+ key         | price
+-------------+-------
+ c64         | 0
+ zx-spectrum | 0
+(2 rows)
+rows visited: 14
+```]
+
+The statement is one batch, which rewrites the catalog row and touches no other. In the catalog each
+attribute now has an _id_, which stays with it whatever else changes, and the table has _layouts_:
+`layout 1` is the one rows are written in now, its attributes in the order of the schema, and
+`was 0 (1 text, 2 integer)` is the one the rows already there are in, two attributes by id and domain.
+A row of layout 0 has no `price`, so it reads as the default. A new row says its layout first:
+
+#output(title: "$ sql DIR \"…\"", size: 6.2pt)[```
+INSERT INTO computers VALUES ('amiga', 'commodore', 1985, 699)
+inserted 1 row
+
+$ dump-tail DIR 44
+02 61 6d 69 67 61 00 fe 01 00 00 00 02 09 00 00  .amiga..........
+00 63 6f 6d 6d 6f 64 6f 72 65 01 c1 07 00 00 00  .commodore......
+00 00 00 01 bb 02 00 00 00 00 00 00              ............
+(44 bytes)
+```]
+
+After the key, `fe` and `01 00 00 00` say layout 1, then the three attributes. Rows of layout 0 have
+no such prefix, which is why no row a table wrote before its first `ALTER TABLE` changes, and why no
+byte of the earlier chapters does. A rename changes only the catalog, since a row holds no names. A
+change of domain converts on reading: an integer to its digits, and text to the integer it spells,
+which only works if every value does. So `ALTER … TYPE` reads every row first, and its batch checks
+the version of each one, as `DELETE` does: a row changed in between fails it, and it reads again.
+
+#output(title: "$ sql DIR \"…\"", size: 6.2pt)[```
+ALTER TABLE computers RENAME year TO released
+altered computers
+
+ALTER TABLE computers ALTER price TYPE TEXT
+altered computers
+
+SELECT key, released, price FROM computers WHERE released > 1981
+plan:
+  From computers (table 1)
+    Project key, released, price
+      Filter released > 1981
+        FullScan (fold: every row of every table)
+ key         | released | price
+-------------+----------+-------
+ c64         | 1982     | 0
+ zx-spectrum | 1982     | 0
+ amiga       | 1985     | 699
+(3 rows)
+rows visited: 15
+
+ALTER TABLE computers DROP price REWRITE
+altered computers, and wrote 7 rows again
+
+SELECT attributes FROM tables WHERE key = 'computers'
+plan:
+  From tables (table 0)
+    Project attributes
+      Get 'computers' (get: one lookup)
+ attributes
+-------------------------------------------------
+ maker text id 1, released integer id 2 layout 3
+(1 row)
+rows visited: 1
+
+ALTER TABLE computers DROP key
+error: the key of computers can't be altered
+```]
+
+A dropped attribute goes from the schema and stays in the earlier layouts, so an old row still
+decodes and its value is skipped. `REWRITE` then writes every row in an earlier layout again, a
+thousand to a batch, each with a check of the version it was read at, and last takes the earlier
+layouts out of the catalog: no row is in them any more, since every write after the catalog changed
+was in the new layout. That leaves `layout 3` alone. The key can't change, because it's what the rows
+are found by.
+
+A write that read the catalog before the change, and goes in after, would write a row in a layout the
+table no longer has. So every write's batch also checks the version of its table's row in the
+catalog, as it was when the statement was planned, and a write that fails that check is planned
+again. That costs a check per statement, and no two writes conflict over it, since no write changes
+the catalog row. A test of a rewrite while another thread updates rows leaves every row in the new
+layout with the update's value; without the rewrite's checks of each row, updates are lost.
+
+The two ways cost differently. Read through its layout, a row costs a lookup of the layout and a
+translation, every time it's read, for as long as it isn't written again, and the catalog keeps the
+old layouts. Rewritten, the table is written once more at the time of the change, all of it garbage
+for the next merge, and the rows read as plainly as before.
 
 == Union, intersection, difference
 
@@ -501,15 +620,14 @@ others.
    id. A `CREATE TABLE` rewrites the rows of the tables it references, so a drop of one can't miss
    it.],
   [`UNION ALL` keeps repeats and needs no merge. `INTERSECT` binds tighter than `UNION` and `EXCEPT`.],
-)
-
-#todo(
-  [`ALTER TABLE`.],
+  [`ALTER TABLE` changes the catalog in one batch and leaves the rows, each read through the layout
+   it was written in; `REWRITE` writes them again in the new one. Every write checks its table's
+   catalog row, so none is in a layout the table has forgotten.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 6
-// body: aea2357d14e7
+// revision: 7
+// body: 0893999c0f99
 // activity: 2026-12-02 | r1 | stage | yabiir | note | tracking started at research-done
 // activity: 2026-12-02 | r1 | stage | yabiir | note | new chapter, not reviewed by the author
 // chapter-status:end

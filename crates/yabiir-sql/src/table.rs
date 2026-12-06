@@ -89,6 +89,47 @@ const TAG_TEXT: u8 = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
     pub(crate) columns: Vec<(String, Domain)>,
+    /// For a table `ALTER TABLE` has changed, how its rows are laid out;
+    /// `None` for one never altered, whose rows hold its attributes in
+    /// order, each attribute's id its position.
+    pub(crate) history: Option<Box<History>>,
+}
+
+/// The layouts a table's rows can be in. Each attribute has an id that
+/// stays with it through renames and other attributes' coming and going.
+/// A row records the number of the layout it was written in, unless that's
+/// layout 0, and is read through it: an attribute the layout lacks gets its
+/// default, and one in another domain is converted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct History {
+    /// The id of each attribute after the key, in the schema's order.
+    pub(crate) ids: Vec<i64>,
+    /// What an attribute is when a row's layout lacks it, by id.
+    pub(crate) defaults: Vec<(i64, Datum)>,
+    /// The layout rows are written in now: the schema's attributes.
+    pub(crate) current: u32,
+    /// Earlier layouts rows may still be in: each attribute's id and
+    /// domain, in the order they're stored.
+    pub(crate) earlier: Vec<(u32, Vec<(i64, Domain)>)>,
+}
+
+/// The tag a row written in a layout other than 0 starts with, before the
+/// layout's number as 4 bytes, little-endian.
+const TAG_LAYOUT: u8 = 0xfe;
+
+/// `datum` in `domain`, if it has a value there: an integer as its digits,
+/// and text that's an integer's digits as that integer.
+pub(crate) fn convert(datum: &Datum, domain: Domain) -> Option<Datum> {
+    match (datum, domain) {
+        (Datum::Integer(_), Domain::Integer) | (Datum::Text(_), Domain::Text) => {
+            Some(datum.clone())
+        }
+        (Datum::Integer(n), Domain::Text) => Some(Datum::Text(n.to_string())),
+        (Datum::Text(s), Domain::Integer) => s
+            .parse()
+            .ok()
+            .map(Datum::Integer),
+    }
 }
 
 impl Schema {
@@ -105,7 +146,19 @@ impl Schema {
             );
             columns.push((name.to_string(), *domain));
         }
-        Schema { columns }
+        Schema {
+            columns,
+            history: None,
+        }
+    }
+
+    /// The id of attribute `index`: its position, unless the table has
+    /// been altered. Index entries name an attribute by its id.
+    pub(crate) fn id_of(&self, index: usize) -> i64 {
+        match &self.history {
+            Some(h) if index > 0 => h.ids[index - 1],
+            _ => index as i64,
+        }
     }
 
     /// The names of the table's fields, `key` first.
@@ -145,6 +198,15 @@ impl Schema {
     /// against their domains.
     pub fn encode(&self, attributes: &[Datum]) -> Vec<u8> {
         let mut out = Vec::new();
+        if let Some(h) = &self.history
+            && h.current != 0
+        {
+            out.push(TAG_LAYOUT);
+            out.extend_from_slice(
+                &h.current
+                    .to_le_bytes(),
+            );
+        }
         for datum in attributes {
             match datum {
                 Datum::Integer(n) => {
@@ -162,14 +224,81 @@ impl Schema {
     }
 
     /// The attributes in the bytes of a value. Fails unless the bytes are
-    /// exactly one datum per attribute, each in its domain.
-    pub fn decode(&self, mut bytes: &[u8]) -> Result<Vec<Datum>, String> {
+    /// exactly one datum per attribute, each in its domain. A row of an
+    /// altered table is read through the layout it was written in.
+    pub fn decode(&self, bytes: &[u8]) -> Result<Vec<Datum>, String> {
+        let (layout, rest) = match bytes.split_first() {
+            Some((&TAG_LAYOUT, rest)) => {
+                let (n, rest) = rest
+                    .split_first_chunk::<4>()
+                    .ok_or("the layout number is cut short")?;
+                (u32::from_le_bytes(*n), rest)
+            }
+            _ => (0, bytes),
+        };
+        let Some(h) = &self.history else {
+            if layout != 0 {
+                return Err(format!("layout {layout}, in a table never altered"));
+            }
+            return Self::decode_fields(&self.columns[1..], rest);
+        };
+        if layout == h.current {
+            return Self::decode_fields(&self.columns[1..], rest);
+        }
+        let Some((_, stored)) = h
+            .earlier
+            .iter()
+            .find(|(n, _)| *n == layout)
+        else {
+            return Err(format!("layout {layout} isn't one the table has"));
+        };
+        let named: Vec<(String, Domain)> = stored
+            .iter()
+            .map(|(id, domain)| (format!("attribute {id}"), *domain))
+            .collect();
+        let fields = Self::decode_fields(&named, rest)?;
         let mut out = Vec::with_capacity(
-            self.columns
-                .len()
-                - 1,
+            h.ids
+                .len(),
         );
-        for (name, domain) in &self.columns[1..] {
+        for (id, (name, domain)) in h
+            .ids
+            .iter()
+            .zip(&self.columns[1..])
+        {
+            let found = stored
+                .iter()
+                .position(|(s, _)| s == id)
+                .map(|at| &fields[at])
+                .or_else(|| {
+                    h.defaults
+                        .iter()
+                        .find(|(d, _)| d == id)
+                        .map(|(_, v)| v)
+                })
+                .ok_or_else(|| format!("{name} has no value in layout {layout}, and no default"))?;
+            out.push(
+                convert(found, *domain)
+                    .ok_or_else(|| format!("{name} can't be {domain}: it's {found}"))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// The layout a stored value was written in.
+    pub(crate) fn layout_of(value: &[u8]) -> u32 {
+        match value.split_first() {
+            Some((&TAG_LAYOUT, rest)) => rest
+                .split_first_chunk::<4>()
+                .map_or(0, |(n, _)| u32::from_le_bytes(*n)),
+            _ => 0,
+        }
+    }
+
+    /// One datum per attribute of `columns`, in `bytes`.
+    fn decode_fields(columns: &[(String, Domain)], mut bytes: &[u8]) -> Result<Vec<Datum>, String> {
+        let mut out = Vec::with_capacity(columns.len());
+        for (name, domain) in columns {
             let (&tag, rest) = bytes
                 .split_first()
                 .ok_or_else(|| format!("the value ends before {name}"))?;
@@ -307,6 +436,13 @@ pub enum Error {
     NoIndex(String),
     /// `DROP INDEX` on a foreign key, whose checks read its entries.
     ForeignKeyIndex(String),
+    /// `ALTER TABLE` of the key, which identifies the rows.
+    KeyAltered(String),
+    /// `ALTER TABLE … DROP` of a table's only attribute after its key.
+    LastAttribute(String),
+    /// A change of domain of an attribute with index entries, which hold
+    /// its values in the old domain.
+    IndexedAttribute(String),
     /// `DROP TABLE` of a table another table's foreign key references.
     TableReferenced {
         table: String,
@@ -345,7 +481,10 @@ impl fmt::Display for Error {
             Error::TableExists(t) => write!(f, "table {t} already exists"),
             Error::RepeatedAttribute(name) => write!(f, "there is already an attribute {name}"),
             Error::ReadOnlyTable(t) => {
-                write!(f, "{t} is written only by CREATE and DROP statements")
+                write!(
+                    f,
+                    "{t} is written only by CREATE, ALTER and DROP statements"
+                )
             }
             Error::NotUnionCompatible { left, right } => {
                 write!(
@@ -406,6 +545,14 @@ impl fmt::Display for Error {
             Error::KeyIndexed(t) => write!(f, "the key of {t} is indexed by the keydir already"),
             Error::IndexExists(a) => write!(f, "{a} has an index already"),
             Error::NoIndex(a) => write!(f, "{a} has no index"),
+            Error::KeyAltered(t) => write!(f, "the key of {t} can't be altered"),
+            Error::LastAttribute(t) => write!(f, "{t} needs an attribute besides its key"),
+            Error::IndexedAttribute(a) => {
+                write!(
+                    f,
+                    "{a} has an index, which holds its values in their domain"
+                )
+            }
             Error::ForeignKeyIndex(a) => {
                 write!(f, "{a} is a foreign key, whose checks read its index")
             }
@@ -875,10 +1022,10 @@ pub(crate) fn index_id(id: i64) -> i64 {
 /// The stored key of the index entry that says the row with key `key` of
 /// table `table` has `value` in attribute `attribute`. The entry has no
 /// value: its key is all it says.
-pub(crate) fn index_entry(table: i64, attribute: usize, value: &Datum, key: &str) -> Vec<u8> {
+pub(crate) fn index_entry(table: i64, attribute: i64, value: &Datum, key: &str) -> Vec<u8> {
     encode_key(&[
         Datum::Integer(index_id(table)),
-        Datum::Integer(attribute as i64),
+        Datum::Integer(attribute),
         value.clone(),
         Datum::Text(key.into()),
     ])
@@ -889,12 +1036,9 @@ pub(crate) type KeyBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 /// The entries of the index on attribute `attribute` of table `table` whose
 /// value passes `test`, as a range of the store, if it is one.
-pub(crate) fn index_range(table: i64, attribute: usize, test: &Test) -> Option<KeyBounds> {
+pub(crate) fn index_range(table: i64, attribute: i64, test: &Test) -> Option<KeyBounds> {
     let at = |value: Option<&Datum>| {
-        let mut parts = vec![
-            Datum::Integer(index_id(table)),
-            Datum::Integer(attribute as i64),
-        ];
+        let mut parts = vec![Datum::Integer(index_id(table)), Datum::Integer(attribute)];
         parts.extend(value.cloned());
         encode_key(&parts)
     };
@@ -1221,7 +1365,7 @@ fn run(
                 extent.table,
                 extent
                     .table
-                    .and_then(|id| index_range(id, *attribute, test)),
+                    .and_then(|id| index_range(id, schema.id_of(*attribute), test)),
             ) else {
                 unreachable!("an index scan is planned for a table of a catalog, on a range");
             };

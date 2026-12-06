@@ -810,6 +810,18 @@ pub struct Table {
 }
 
 impl Table {
+    /// Whether the planner can read the entries of attribute `i`: a
+    /// complete index, or a foreign key, whose entries are kept from the
+    /// table's start.
+    fn readable(&self, i: usize) -> bool {
+        self.indexed
+            .contains(&i)
+            || self
+                .references
+                .iter()
+                .any(|(j, _)| *j == i)
+    }
+
     /// The attributes whose index entries a write keeps: the foreign keys,
     /// and the indexed ones.
     fn kept(&self) -> Vec<usize> {
@@ -1399,7 +1411,8 @@ impl<'a> Database<'a> {
     /// again. Then each row already there gets its entry, a page at a time,
     /// each with a check of the version the row was read at, so a row that
     /// changed is read again. Last, the catalog says the index is complete,
-    /// and the planner can use it. A foreign key has its entries already.
+    /// and the planner can use it. A foreign key's attribute has its index
+    /// already.
     /// Stopped halfway, the index stays unused, and `CREATE INDEX` again
     /// finishes it.
     pub fn create_index(&self, name: &str, attribute: &str) -> Result<usize, Error> {
@@ -1439,10 +1452,7 @@ impl<'a> Database<'a> {
             Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
         };
         let (table, i) = change(&|table, i| {
-            if table
-                .indexed
-                .contains(&i)
-            {
+            if table.readable(i) {
                 return Err(Error::IndexExists(format!("{}.{attribute}", table.name)));
             }
             if table
@@ -1451,19 +1461,9 @@ impl<'a> Database<'a> {
             {
                 return Ok(false);
             }
-            if table
-                .references
-                .iter()
-                .any(|(j, _)| *j == i)
-            {
-                table
-                    .indexed
-                    .push(i);
-            } else {
-                table
-                    .building
-                    .push(i);
-            }
+            table
+                .building
+                .push(i);
             Ok(true)
         })?;
         let rows = self.stored_keys(table.id)?;
@@ -1550,9 +1550,8 @@ impl<'a> Database<'a> {
     /// still the one written: a `CREATE INDEX` of the same attribute in
     /// between rewrites it and builds its own entries, and the drop leaves
     /// the rest to it. An index scan tests every row it gets, so an entry
-    /// left over costs a read and never a wrong row. A foreign key keeps
-    /// its entries for its own checks, so dropping its index only stops the
-    /// planner from reading them.
+    /// left over costs a read and never a wrong row. A foreign key's index
+    /// goes only with the key: its checks read the entries.
     pub fn drop_index(&self, name: &str, attribute: &str) -> Result<usize, Error> {
         let key = self.catalog_key(&name.to_ascii_lowercase());
         let mut written = None;
@@ -1561,6 +1560,16 @@ impl<'a> Database<'a> {
             let i = table
                 .schema
                 .index_of(attribute)?;
+            if table
+                .references
+                .iter()
+                .any(|(j, _)| *j == i)
+            {
+                return Err(Error::ForeignKeyIndex(format!(
+                    "{}.{attribute}",
+                    table.name
+                )));
+            }
             let before = (
                 table
                     .indexed
@@ -1610,13 +1619,6 @@ impl<'a> Database<'a> {
         let Some((table, i)) = written else {
             return Err(Error::TooManyConflicts(WRITE_ATTEMPTS));
         };
-        if table
-            .references
-            .iter()
-            .any(|(j, _)| *j == i)
-        {
-            return Ok(0);
-        }
         let Some(version) = self
             .store
             .get_versioned(&key)?
@@ -1655,11 +1657,15 @@ impl<'a> Database<'a> {
     /// instead of every row, when that reads fewer records: the entries
     /// that pass, counted in the keydir without reading one, and a `get`
     /// for each, against the table's rows. Only in a sorted store, where
-    /// an index is a range, and only a complete index the catalog records.
+    /// an index is a range, and only a complete index the catalog records,
+    /// or a foreign key's.
     fn with_index(&self, table: &Table, plan: Plan) -> Plan {
-        if table
+        if (table
             .indexed
             .is_empty()
+            && table
+                .references
+                .is_empty())
             || self
                 .store
                 .key_order()
@@ -1714,11 +1720,7 @@ impl<'a> Database<'a> {
         let best = tests
             .iter()
             .enumerate()
-            .filter(|(_, (i, _, _))| {
-                table
-                    .indexed
-                    .contains(i)
-            })
+            .filter(|(_, (i, _, _))| table.readable(*i))
             .filter_map(|(k, (i, _, test))| {
                 let (low, high) = index_range(table.id, *i, test)?;
                 let n = self
@@ -7278,7 +7280,6 @@ mod tests {
                 .unwrap();
             }
             run(&db, "CREATE INDEX ON computers (year)").unwrap();
-            run(&db, "CREATE INDEX ON computers (maker)").unwrap();
             let plan = plan_of(&db, "SELECT key FROM computers WHERE year = 1982");
             assert_eq!(
                 plan.contains("IndexScan"),
@@ -7296,9 +7297,10 @@ mod tests {
                 index_and_rows(&db, &store, "computers", 2).0,
                 Vec::<String>::new()
             );
-            assert!(rows(&db, "SELECT * FROM tables").contains(
-                &"computers|2|maker text indexed references makers, year integer".into()
-            ));
+            assert!(
+                rows(&db, "SELECT * FROM tables")
+                    .contains(&"computers|2|maker text references makers, year integer".into())
+            );
             let plan = plan_of(&db, "SELECT key FROM computers WHERE year = 1982");
             assert!(!plan.contains("IndexScan"), "{plan}");
             // A write planned while the index was there is planned again,
@@ -7329,8 +7331,8 @@ mod tests {
             ));
             // A foreign key's entries stay, for its own checks.
             assert!(matches!(
-                run(&db, "DROP INDEX ON computers (maker)").unwrap(),
-                Outcome::IndexDropped { entries: 0, .. }
+                run(&db, "DROP INDEX ON computers (maker)"),
+                Err(Error::ForeignKeyIndex(_))
             ));
             let (entries, rows_now) = index_and_rows(&db, &store, "computers", 1);
             assert_eq!(entries, rows_now);
@@ -7489,11 +7491,17 @@ mod tests {
                 run(&db, "CREATE INDEX ON computers (colour)"),
                 Err(Error::NoSuchField(_))
             ));
-            // A foreign key has its entries already: complete at once.
-            run(&db, "CREATE INDEX ON computers (maker)").unwrap();
-            assert!(
-                rows(&db, "SELECT attributes FROM tables WHERE key = 'computers'")
-                    == ["maker text indexed references makers, year integer indexed"]
+            // A foreign key's attribute has its index already, and the
+            // planner reads it.
+            assert!(matches!(
+                run(&db, "CREATE INDEX ON computers (maker)"),
+                Err(Error::IndexExists(_))
+            ));
+            let plan = plan_of(&db, "SELECT key FROM computers WHERE maker = 'm3'");
+            assert_eq!(
+                plan.contains("IndexScan maker"),
+                order == KeyOrder::Sorted,
+                "{plan}"
             );
             // Writes keep both indices.
             run(&db, "UPDATE computers SET year = 2001 WHERE key = 'k001'").unwrap();

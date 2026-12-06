@@ -305,6 +305,8 @@ pub enum Error {
     IndexExists(String),
     /// `DROP INDEX` on an attribute that has none.
     NoIndex(String),
+    /// `DROP INDEX` on a foreign key, whose checks read its entries.
+    ForeignKeyIndex(String),
     /// `DROP TABLE` of a table another table's foreign key references.
     TableReferenced {
         table: String,
@@ -404,6 +406,9 @@ impl fmt::Display for Error {
             Error::KeyIndexed(t) => write!(f, "the key of {t} is indexed by the keydir already"),
             Error::IndexExists(a) => write!(f, "{a} has an index already"),
             Error::NoIndex(a) => write!(f, "{a} has no index"),
+            Error::ForeignKeyIndex(a) => {
+                write!(f, "{a} is a foreign key, whose checks read its index")
+            }
             Error::TableReferenced { table, by } => {
                 write!(f, "table {table} is still referenced by {by}")
             }

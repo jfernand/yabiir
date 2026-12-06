@@ -135,7 +135,9 @@ With the index, a delete costs about the same at every size. Reading every compu
 them, and at 100,000 computers it isn't run.
 
 The index is written by every insert, and an insert is the common case. Each entry adds 44 bytes to
-the log, which the next section's numbers include.
+the log, which the next section's numbers include. The planner reads the same entries for a query,
+as for any index of @ch-secondary: in a sorted store, `WHERE maker = 'commodore'` reads the
+computers by Commodore, and not every computer.
 
 == Two writers
 

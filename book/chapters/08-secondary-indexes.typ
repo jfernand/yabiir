@@ -300,8 +300,9 @@ entry. Without the check, the insert goes in with no entry.
 
 If `CREATE INDEX` stops between steps, the catalog still says `indexing`. Writes keep the entries,
 the planner leaves the index alone, and running `CREATE INDEX` again finishes it. The foreign keys of
-@ch-foreign-keys keep entries of the same form for their own checks, so an index on one is complete
-at once.
+@ch-foreign-keys keep entries of the same form for their own checks, from the moment the table is
+created. So a foreign key's attribute has an index already, and the planner reads it like any other:
+`CREATE INDEX` on one says it exists.
 
 `DELETE` and `UPDATE` find their rows with the same plan as `SELECT`, so they read the index too,
 when it's cheaper. Two computers from 1998 move to 1999, and then the four from 1999 go:
@@ -347,8 +348,8 @@ A `CREATE INDEX` of the same attribute could start while those entries are going
 have the same keys. So each batch of the drop also checks that the catalog row is the one the drop
 wrote. If a `CREATE INDEX` has changed it, the drop stops and leaves the rest. An entry left over
 from before names a row that may have changed since. That costs an index scan a read, and never a
-wrong answer, because the scan tests every row it gets. Dropping the index of a foreign key takes
-only the word: the key's own checks still need the entries.
+wrong answer, because the scan tests every row it gets. `DROP INDEX` on a foreign key is refused,
+since the key's own checks read the entries.
 
 == Inverted indices
 
@@ -405,13 +406,10 @@ That's a secondary index: one more table, paid for on every write.
   [Measured: each index adds a write to every insert, and turns a scan into a read of the matches.],
 )
 
-#todo(
-  [The planner using a foreign key's entries without `CREATE INDEX`.],
-)
 // chapter-status:begin
 // stage: research-done
-// revision: 10
-// body: ae15515a2fe5
+// revision: 11
+// body: 413460c908e5
 // activity: 2026-11-22 | r5 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r5 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r5 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

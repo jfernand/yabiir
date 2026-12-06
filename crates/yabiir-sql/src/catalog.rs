@@ -3620,6 +3620,7 @@ impl<'a> Database<'a> {
             self.store
                 .key_order(),
         )?;
+        let plan = self.with_index(&table, plan);
         Ok((table, plan))
     }
 
@@ -3633,7 +3634,8 @@ impl<'a> Database<'a> {
             &table.schema,
             self.store
                 .key_order(),
-        )?;
+        )?
+        .with_selection(|plan| self.with_index(&table, plan));
         Ok((table, plan))
     }
 
@@ -7343,6 +7345,73 @@ mod tests {
             ));
             let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
             assert_eq!(entries, rows_now);
+        }
+    }
+
+    #[test]
+    fn delete_and_update_find_their_rows_through_an_index() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE computers (maker TEXT, year INTEGER)").unwrap();
+            for n in 0..300i64 {
+                run(
+                    &db,
+                    &format!(
+                        "INSERT INTO computers VALUES ('k{n:03}', 'm', {})",
+                        1970 + n % 30
+                    ),
+                )
+                .unwrap();
+            }
+            run(&db, "CREATE INDEX ON computers (year)").unwrap();
+            let sorted = order == KeyOrder::Sorted;
+            // Ten rows a year: twenty entries and twenty gets through the
+            // index, against 300 rows by scan.
+            let Outcome::Updated(u) = run(
+                &db,
+                "UPDATE computers SET year = year + 1 WHERE year = 1982",
+            )
+            .unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(u.rows, 10);
+            if sorted {
+                assert_eq!(u.visited, 20);
+            }
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
+            assert_eq!(entries, rows_now);
+            assert_eq!(
+                rows(&db, "SELECT key FROM computers WHERE year = 1982").len(),
+                0
+            );
+            assert_eq!(
+                rows(&db, "SELECT key FROM computers WHERE year = 1983").len(),
+                20
+            );
+            let Outcome::Deleted(d) = run(&db, "DELETE FROM computers WHERE year = 1983").unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(d.rows, 20);
+            if sorted {
+                assert_eq!(d.visited, 40);
+            }
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
+            assert_eq!(entries, rows_now);
+            assert_eq!(rows_now.len(), 280);
+            // A wide range is cheaper by scan.
+            let Outcome::Deleted(d) = run(&db, "DELETE FROM computers WHERE year > 1975").unwrap()
+            else {
+                unreachable!()
+            };
+            if sorted {
+                assert_eq!(d.visited, 280);
+            }
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
+            assert_eq!(entries, rows_now);
+            assert_eq!(rows_now.len(), 60);
         }
     }
 

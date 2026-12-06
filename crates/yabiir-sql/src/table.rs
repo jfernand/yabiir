@@ -1805,6 +1805,15 @@ pub struct UpdatePlan {
 }
 
 impl UpdatePlan {
+    /// The same assignments, with the rows they change chosen by
+    /// `choose(selection)` instead.
+    pub(crate) fn with_selection(self, choose: impl FnOnce(Plan) -> Plan) -> UpdatePlan {
+        UpdatePlan {
+            selection: choose(self.selection),
+            ..self
+        }
+    }
+
     /// The row with the assignments applied, all computed from the old row.
     fn apply(&self, old: &[Datum], schema: &Schema) -> Result<Vec<Datum>, Error> {
         let mut new = old.to_vec();

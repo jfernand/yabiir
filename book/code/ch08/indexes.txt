@@ -121,8 +121,16 @@ plan:
 (20 rows)
 rows visited: 60
 
+$ sql DIR "UPDATE computers SET year = year + 1 WHERE year = 1998" --sorted
+updated 2 rows
+rows visited: 4
+
+$ sql DIR "DELETE FROM computers WHERE year = 1999" --sorted
+deleted 4 rows
+rows visited: 8
+
 $ sql DIR "DROP INDEX ON computers (year)" --sorted
-dropped the index on computers.year: 60 entries
+dropped the index on computers.year: 56 entries
 
 $ sql DIR "SELECT attributes FROM tables WHERE key = 'computers'" --sorted
 plan:
@@ -146,5 +154,5 @@ plan:
  c36 | maker-0
  c6  | maker-0
 (2 rows)
-rows visited: 60
+rows visited: 56
 

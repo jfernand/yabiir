@@ -303,13 +303,31 @@ the planner leaves the index alone, and running `CREATE INDEX` again finishes it
 @ch-foreign-keys keep entries of the same form for their own checks, so an index on one is complete
 at once.
 
+`DELETE` and `UPDATE` find their rows with the same plan as `SELECT`, so they read the index too,
+when it's cheaper. Two computers from 1998 move to 1999, and then the four from 1999 go:
+
+#output(title: "$ sql DIR \"…\" --sorted", size: 6.8pt)[```
+UPDATE computers SET year = year + 1 WHERE year = 1998
+updated 2 rows
+rows visited: 4
+
+DELETE FROM computers WHERE year = 1999
+deleted 4 rows
+rows visited: 8
+```]
+
+Each reads two records a row, the entry and the row, against 60 for a scan. The `UPDATE` changes the
+indexed attribute itself: its batch deletes each row's entry for 1998 and writes one for 1999, as
+every write keeps every index. Each row found is read again by its key and tested before it's
+written, as in @ch-delete, so an entry that names a row that has changed since finds nothing to do.
+
 `DROP INDEX` undoes it in two steps. One batch takes the word out of the catalog row, so from then on
 no write keeps the entries, and the planner stops reading them. Then the entries go, a thousand a
 batch:
 
 #output(title: "$ sql DIR \"…\" --sorted", size: 6.8pt)[```
 DROP INDEX ON computers (year)
-dropped the index on computers.year: 60 entries
+dropped the index on computers.year: 56 entries
 
 SELECT key, maker FROM computers WHERE year = 1982
 plan:
@@ -388,13 +406,12 @@ That's a secondary index: one more table, paid for on every write.
 )
 
 #todo(
-  [`DELETE` and `UPDATE` reading an index; the planner using a foreign key's entries without
-   `CREATE INDEX`.],
+  [The planner using a foreign key's entries without `CREATE INDEX`.],
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 9
-// body: 74dc0510a0ba
+// revision: 10
+// body: ae15515a2fe5
 // activity: 2026-11-22 | r5 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r5 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r5 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

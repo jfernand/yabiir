@@ -151,12 +151,45 @@ inserted 1 row
 ```]
 
 In SQL the list can leave attributes out, and they get their default or `NULL`. yabiir-sql has no
-`NULL`, and only an attribute `ALTER TABLE` added has a default, for the rows written before it. So
-the list has to name every attribute, the key too:
+`NULL`, so an attribute the list leaves out has to have a default, and `since` has none:
 
 #output(title: "$ sql DIR \"INSERT INTO makers (key) SELECT maker FROM computers\"", size: 6.8pt)[```
-error: the list of attributes leaves out since, and there's no NULL to put in it
+error: the list of attributes leaves out since, which has no default, and there's no NULL to put in it
 ```]
+
+`CREATE TABLE` gives an attribute one with `DEFAULT literal`, and the catalog keeps it. The `Reorder`
+puts it in, and a `VALUES` with a list of attributes takes the same defaults:
+
+#output(title: "$ sql DIR \"…\"", size: 6.2pt)[```
+CREATE TABLE founded (since INTEGER DEFAULT 1900)
+created table founded (id 5)
+
+INSERT INTO founded (key) SELECT maker FROM computers WHERE year < 1982
+plan:
+  Reorder to key, since (the table's order, defaults since = 1900)
+    From computers (table 1)
+      Project maker
+        Filter year < 1982
+          FullScan (fold: every row of every table)
+inserted 2 rows
+
+INSERT INTO founded (key, since) VALUES ('ibm', 1911)
+inserted 1 row
+
+SELECT * FROM founded
+plan:
+  From founded (table 5)
+    FullScan (fold: every row of every table)
+ key   | since
+-------+-------
+ apple | 1900
+ atari | 1900
+ ibm   | 1911
+(3 rows)
+rows visited: 25
+```]
+
+The key never has a default: every row would have the same one, and a key names one row.
 
 == A crash in the middle
 
@@ -218,7 +251,8 @@ That's `INSERT … SELECT`: the query's answer, inserted as one relation.
   [The batch also checks every row the query read, so a writer that changes one makes the query run
    again. A new row it would have matched isn't caught.],
   [The query's attributes match the table's by position and domain, not by name, unless the statement
-   lists the attributes it fills. Without `NULL`, the list names all of them.],
+   lists the attributes it fills. Without `NULL`, an attribute it leaves out takes its `DEFAULT`, and
+   one without a default can't be left out.],
   [Measured: copying 20 rows row by row, 1,235 of 1,301 crash points leave a partial copy. As one
    statement, none do.],
 )

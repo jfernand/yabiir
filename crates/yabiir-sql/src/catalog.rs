@@ -64,6 +64,13 @@ pub enum Statement {
     Create(Create),
     Query(Query),
     Insert(Insert),
+    /// `INSERT INTO table (attributes) VALUES (values)`: the attributes
+    /// left out take their defaults.
+    InsertValues {
+        table: String,
+        attributes: Vec<String>,
+        values: Vec<Datum>,
+    },
     InsertSelect(InsertSelect),
     Delete(Delete),
     Update(Update),
@@ -117,6 +124,9 @@ pub struct Create {
     pub cascade: Vec<String>,
     /// The attributes declared `INDEXED`.
     pub indexed: Vec<String>,
+    /// Each attribute's `DEFAULT`, if it has one: what an `INSERT` that
+    /// leaves it out puts in it.
+    pub defaults: Vec<(String, Datum)>,
 }
 
 /// `INSERT INTO table [(attributes)] query`: relational assignment, all of
@@ -339,8 +349,29 @@ fn insert(p: &mut Parser) -> Result<Statement, ParseError> {
             return Err(p.error("',' or ')'"));
         }
         p.advance();
+        if p.is_word("VALUES") {
+            p.advance();
+            if *p.peek() != Token::LeftParen {
+                return Err(p.error("'('"));
+            }
+            p.advance();
+            let mut values = vec![table::constant(p)?];
+            while *p.peek() == Token::Comma {
+                p.advance();
+                values.push(table::constant(p)?);
+            }
+            if *p.peek() != Token::RightParen {
+                return Err(p.error("',' or ')'"));
+            }
+            p.advance();
+            return Ok(Statement::InsertValues {
+                table,
+                attributes: names,
+                values,
+            });
+        }
         if !p.is_word("SELECT") {
-            return Err(p.error("SELECT"));
+            return Err(p.error("VALUES or SELECT"));
         }
         attributes = Some(names);
     }
@@ -376,6 +407,7 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
         references,
         cascade,
         indexed,
+        defaults,
         ..
     } = attributes(p)?;
     if *p.peek() != Token::RightParen {
@@ -393,6 +425,7 @@ fn create(p: &mut Parser) -> Result<Create, ParseError> {
         references,
         cascade,
         indexed,
+        defaults,
     })
 }
 
@@ -480,6 +513,8 @@ struct Attributes {
     references: Vec<(String, String)>,
     cascade: Vec<String>,
     indexed: Vec<(String, bool)>,
+    /// Each attribute's `DEFAULT`.
+    defaults: Vec<(String, Datum)>,
     /// What only the catalog's text has, for an altered table.
     history: Option<Recorded>,
 }
@@ -517,7 +552,7 @@ fn attributes_in(p: &mut Parser, catalog: bool) -> Result<Attributes, ParseError
                 .ids
                 .push((name.clone(), n));
         }
-        if catalog && p.is_word("DEFAULT") {
+        if p.is_word("DEFAULT") {
             p.advance();
             recorded
                 .defaults
@@ -545,6 +580,9 @@ fn attributes_in(p: &mut Parser, catalog: bool) -> Result<Attributes, ParseError
         }
         out.push((name, domain));
         if *p.peek() != Token::Comma {
+            let defaults = recorded
+                .defaults
+                .clone();
             let history = if catalog && p.is_word("LAYOUT") {
                 p.advance();
                 recorded.current = layout_number(p)?;
@@ -583,6 +621,7 @@ fn attributes_in(p: &mut Parser, catalog: bool) -> Result<Attributes, ParseError
                 references,
                 cascade,
                 indexed,
+                defaults,
                 history,
             });
         }
@@ -1400,6 +1439,78 @@ fn altered(table: &Table, change: &Alteration) -> Result<(Table, Option<i64>), E
     Ok((out, gone))
 }
 
+/// Where each attribute of a table's row comes from, in an `INSERT` that
+/// names its attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fill {
+    /// The answer's attribute at this position.
+    Attribute(usize),
+    /// The attribute's default: the list leaves it out.
+    Default(Datum),
+}
+
+/// The values of `INSERT INTO table (attributes) VALUES (values)`, in the
+/// table's order, with a default for each attribute the list leaves out.
+fn in_table_order(
+    table: &Table,
+    attributes: &[String],
+    values: &[Datum],
+) -> Result<Vec<Datum>, Error> {
+    let columns = &table
+        .schema
+        .columns;
+    if attributes.len() != values.len() {
+        return Err(Error::NotInsertCompatible {
+            table: table
+                .name
+                .clone(),
+            expected: attributes
+                .iter()
+                .map(|a| a.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(", "),
+            found: values
+                .iter()
+                .map(|v| table::Sql(v).to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        });
+    }
+    let mut row: Vec<Option<Datum>> = vec![None; columns.len()];
+    for (name, value) in attributes
+        .iter()
+        .zip(values)
+    {
+        let i = table
+            .schema
+            .index_of(name)?;
+        if row[i]
+            .replace(value.clone())
+            .is_some()
+        {
+            return Err(Error::RepeatedAttribute(name.to_ascii_lowercase()));
+        }
+    }
+    row.into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.or_else(|| {
+                table
+                    .schema
+                    .default_of(i)
+                    .cloned()
+            })
+            .ok_or_else(|| {
+                Error::MissingAttribute(
+                    columns[i]
+                        .0
+                        .clone(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// A table, from its row in the catalog.
 fn table_from_row(name: String, id: i64, text: &str, version: u64) -> Result<Table, Error> {
     let mut p = Parser {
@@ -1412,6 +1523,7 @@ fn table_from_row(name: String, id: i64, text: &str, version: u64) -> Result<Tab
         cascade,
         indexed,
         history,
+        ..
     } = attributes_in(&mut p, true)?;
     end(&p)?;
     let mut schema = schema_of(&attributes)?;
@@ -1699,6 +1811,34 @@ impl<'a> Database<'a> {
                 ));
             }
             indexed.push(i);
+        }
+        let mut schema = schema;
+        if !create
+            .defaults
+            .is_empty()
+        {
+            let mut defaults = Vec::new();
+            for (attribute, datum) in &create.defaults {
+                let i = schema.index_of(attribute)?;
+                if i == 0 {
+                    return Err(Error::KeyDefault(
+                        create
+                            .table
+                            .clone(),
+                    ));
+                }
+                schema.check(i, datum)?;
+                defaults.push((i as i64, datum.clone()));
+            }
+            schema.history = Some(Box::new(table::History {
+                ids: (1..schema
+                    .columns
+                    .len() as i64)
+                    .collect(),
+                defaults,
+                current: 0,
+                earlier: Vec::new(),
+            }));
         }
         let counter = self.counter_key();
         let mut targets: Vec<&String> = create
@@ -4285,7 +4425,10 @@ impl<'a> Database<'a> {
                         .map(|row| {
                             order
                                 .iter()
-                                .map(|&i| row[i].clone())
+                                .map(|fill| match fill {
+                                    Fill::Attribute(i) => row[*i].clone(),
+                                    Fill::Default(d) => d.clone(),
+                                })
                                 .collect()
                         })
                         .collect(),
@@ -4421,13 +4564,34 @@ impl<'a> Database<'a> {
             }
             let order = order
                 .into_iter()
-                .zip(expected)
-                .map(|(i, (name, _))| i.ok_or_else(|| Error::MissingAttribute(name.clone())))
-                .collect::<Result<Vec<usize>, Error>>()?;
+                .enumerate()
+                .map(|(j, i)| match i {
+                    Some(i) => Ok(Fill::Attribute(i)),
+                    None => table
+                        .schema
+                        .default_of(j)
+                        .map(|d| Fill::Default(d.clone()))
+                        .ok_or_else(|| {
+                            Error::MissingAttribute(
+                                expected[j]
+                                    .0
+                                    .clone(),
+                            )
+                        }),
+                })
+                .collect::<Result<Vec<Fill>, Error>>()?;
             found = order
                 .iter()
                 .zip(expected)
-                .map(|(&i, (name, _))| (name.clone(), found[i].1))
+                .map(|(fill, (name, domain))| {
+                    (
+                        name.clone(),
+                        match fill {
+                            Fill::Attribute(i) => found[*i].1,
+                            Fill::Default(_) => *domain,
+                        },
+                    )
+                })
                 .collect();
             plan = QueryPlan::Reorder {
                 input: Box::new(plan),
@@ -4619,6 +4783,17 @@ impl<'a> Database<'a> {
                 let table = self.writable(&i.table)?;
                 let guard = self.guard(&table)?;
                 table::insert_in(&i.values, &table.schema, self.extent(&table), &guard)?;
+                Outcome::Inserted(1)
+            }
+            Statement::InsertValues {
+                table,
+                attributes,
+                values,
+            } => {
+                let table = self.writable(table)?;
+                let row = in_table_order(&table, attributes, values)?;
+                let guard = self.guard(&table)?;
+                table::insert_in(&row, &table.schema, self.extent(&table), &guard)?;
                 Outcome::Inserted(1)
             }
             Statement::InsertSelect(i) => {
@@ -5479,7 +5654,7 @@ pub enum QueryPlan {
     /// the input's `order[i]`, under the name `names[i]`.
     Reorder {
         input: Box<QueryPlan>,
-        order: Vec<usize>,
+        order: Vec<Fill>,
         names: Vec<String>,
     },
 }
@@ -5568,10 +5743,27 @@ impl QueryPlan {
                 )?;
                 sides(f, [left, right], depth)
             }
-            QueryPlan::Reorder { input, names, .. } => {
+            QueryPlan::Reorder {
+                input,
+                names,
+                order,
+            } => {
+                let defaults: Vec<String> = order
+                    .iter()
+                    .zip(names)
+                    .filter_map(|(fill, name)| match fill {
+                        Fill::Default(d) => Some(format!("{name} = {}", table::Sql(d))),
+                        Fill::Attribute(_) => None,
+                    })
+                    .collect();
+                let defaults = if defaults.is_empty() {
+                    String::new()
+                } else {
+                    format!(", defaults {}", defaults.join(", "))
+                };
                 writeln!(
                     f,
-                    "{indent}Reorder to {} (the table's order)",
+                    "{indent}Reorder to {} (the table's order{defaults})",
                     names.join(", ")
                 )?;
                 input.explain(f, depth + 1)
@@ -7913,7 +8105,86 @@ mod tests {
                 let e = run(&db, text).unwrap_err();
                 assert!(check(&e), "{text}: {e}");
             }
-            assert!(parse("INSERT INTO classics (key, maker, year) VALUES ('a', 'b', 1)").is_err());
+        }
+    }
+
+    #[test]
+    fn an_insert_that_leaves_out_an_attribute_gives_it_its_default() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            for text in [
+                "CREATE TABLE computers (maker TEXT, year INTEGER DEFAULT 1980, price INTEGER DEFAULT 0)",
+                "CREATE TABLE wanted (maker TEXT)",
+                "INSERT INTO computers (key, maker) VALUES ('c64', 'commodore')",
+                "INSERT INTO computers (maker, key, year) VALUES ('apple', 'apple-ii', 1977)",
+                "INSERT INTO computers VALUES ('pet', 'commodore', 1977, 795)",
+                "INSERT INTO wanted VALUES ('amiga', 'commodore')",
+                "INSERT INTO computers (key, maker) SELECT key, maker FROM wanted",
+            ] {
+                run(&db, text).unwrap();
+            }
+            assert_eq!(
+                rows(&db, "SELECT * FROM computers"),
+                [
+                    "amiga|commodore|1980|0",
+                    "apple-ii|apple|1977|0",
+                    "c64|commodore|1980|0",
+                    "pet|commodore|1977|795"
+                ]
+            );
+            // The defaults outlive a reopen: they're in the catalog.
+            drop(db);
+            let db = Database::open(&store).unwrap();
+            let Statement::InsertSelect(i) =
+                parse("INSERT INTO computers (key, maker) SELECT key, maker FROM wanted").unwrap()
+            else {
+                unreachable!()
+            };
+            let plan = db
+                .plan_insert(&i)
+                .unwrap()
+                .1
+                .to_string();
+            assert!(
+                plan.starts_with(
+                    "Reorder to key, maker, year, price (the table's order, defaults year = 1980, price = 0)"
+                ),
+                "{plan}"
+            );
+            for (text, check) in [
+                (
+                    "INSERT INTO computers (key, year) VALUES ('x', 1)",
+                    (|e| matches!(e, Error::MissingAttribute(a) if a == "maker"))
+                        as fn(&Error) -> bool,
+                ),
+                (
+                    "INSERT INTO computers (maker) VALUES ('x')",
+                    |e| matches!(e, Error::MissingAttribute(a) if a == "key"),
+                ),
+                ("INSERT INTO computers (key, maker) VALUES ('x')", |e| {
+                    matches!(e, Error::NotInsertCompatible { .. })
+                }),
+                (
+                    "INSERT INTO computers (key, key, maker) VALUES ('x', 'y', 'z')",
+                    |e| matches!(e, Error::RepeatedAttribute(_)),
+                ),
+                (
+                    "INSERT INTO computers (key, maker, year) VALUES ('x', 'y', 'z')",
+                    |e| matches!(e, Error::Domain { .. }),
+                ),
+                ("CREATE TABLE bad (year INTEGER DEFAULT 'soon')", |e| {
+                    matches!(e, Error::Domain { .. })
+                }),
+                (
+                    "CREATE TABLE bad (key TEXT DEFAULT 'k', year INTEGER)",
+                    |e| matches!(e, Error::KeyDefault(_) | Error::RepeatedAttribute(_)),
+                ),
+            ] {
+                let e = run(&db, text).unwrap_err();
+                assert!(check(&e), "{text}: {e}");
+            }
         }
     }
 

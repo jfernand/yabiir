@@ -138,7 +138,34 @@ plan:
 inserted 1 row
 
 $ sql DIR "INSERT INTO makers (key) SELECT maker FROM computers"
-error: the list of attributes leaves out since, and there's no NULL to put in it
+error: the list of attributes leaves out since, which has no default, and there's no NULL to put in it
+
+$ sql DIR "CREATE TABLE founded (since INTEGER DEFAULT 1900)"
+created table founded (id 5)
+
+$ sql DIR "INSERT INTO founded (key) SELECT maker FROM computers WHERE year < 1982"
+plan:
+  Reorder to key, since (the table's order, defaults since = 1900)
+    From computers (table 1)
+      Project maker
+        Filter year < 1982
+          FullScan (fold: every row of every table)
+inserted 2 rows
+
+$ sql DIR "INSERT INTO founded (key, since) VALUES ('ibm', 1911)"
+inserted 1 row
+
+$ sql DIR "SELECT * FROM founded"
+plan:
+  From founded (table 5)
+    FullScan (fold: every row of every table)
+ key   | since
+-------+-------
+ apple | 1900
+ atari | 1900
+ ibm   | 1911
+(3 rows)
+rows visited: 25
 
 $ insert-crash DIR
 20 rows copied

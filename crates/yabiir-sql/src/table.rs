@@ -154,6 +154,21 @@ impl Schema {
 
     /// The id of attribute `index`: its position, unless the table has
     /// been altered. Index entries name an attribute by its id.
+    /// What attribute `i` is in a row that doesn't give it: its default,
+    /// if it has one.
+    pub fn default_of(&self, i: usize) -> Option<&Datum> {
+        let h = self
+            .history
+            .as_ref()?;
+        let id = *h
+            .ids
+            .get(i.checked_sub(1)?)?;
+        h.defaults
+            .iter()
+            .find(|(d, _)| *d == id)
+            .map(|(_, datum)| datum)
+    }
+
     pub(crate) fn id_of(&self, index: usize) -> i64 {
         match &self.history {
             Some(h) if index > 0 => h.ids[index - 1],
@@ -438,6 +453,8 @@ pub enum Error {
     ForeignKeyIndex(String),
     /// `ALTER TABLE` of the key, which identifies the rows.
     KeyAltered(String),
+    /// A `DEFAULT` on the key: every row would have the same one.
+    KeyDefault(String),
     /// An expression whose domains don't fit: text added to an integer,
     /// say.
     Expression(String),
@@ -528,7 +545,8 @@ impl fmt::Display for Error {
             ),
             Error::MissingAttribute(name) => write!(
                 f,
-                "the list of attributes leaves out {name}, and there's no NULL to put in it"
+                "the list of attributes leaves out {name}, which has no default, and there's no NULL \
+                 to put in it"
             ),
             Error::NotOneAttribute(found) => write!(
                 f,
@@ -552,6 +570,7 @@ impl fmt::Display for Error {
             Error::IndexExists(a) => write!(f, "{a} has an index already"),
             Error::NoIndex(a) => write!(f, "{a} has no index"),
             Error::KeyAltered(t) => write!(f, "the key of {t} can't be altered"),
+            Error::KeyDefault(t) => write!(f, "the key of {t} can't have a default"),
             Error::Expression(why) => f.write_str(why),
             Error::Arithmetic(why) => f.write_str(why),
             Error::LastAttribute(t) => write!(f, "{t} needs an attribute besides its key"),
@@ -1073,7 +1092,7 @@ pub(crate) fn insert(p: &mut Parser) -> Result<Insert, ParseError> {
 }
 
 /// An expression that names no attribute, computed: a value of `VALUES`.
-fn constant(p: &mut Parser) -> Result<Datum, ParseError> {
+pub(crate) fn constant(p: &mut Parser) -> Result<Datum, ParseError> {
     let at = p.next;
     let e = crate::expr::expr(p)?;
     let fail = |e: Error| ParseError {

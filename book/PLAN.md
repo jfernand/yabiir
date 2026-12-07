@@ -363,7 +363,9 @@ an extension, with grouping defined over sets so it doesn't smuggle bags back in
   through their layout (defaults for missing ids, conversion for changed domains). `REWRITE` re-encodes
   rows in earlier layouts page by page with version checks, then drops the `was` clauses. Index entries
   are named by attribute id. Not yet: table rename, ADD with REFERENCES/INDEXED, TYPE on an indexed
-  attribute, INSERT using defaults.
+  attribute.
+- `CREATE TABLE` takes `DEFAULT literal` (not on the key); `INSERT INTO t (attributes) VALUES …` and
+  `… SELECT` fill the attributes left out from their defaults (2026-12-07, Chapter 9).
 
 
 ## Expressions (2026-12-05)

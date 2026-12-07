@@ -3497,13 +3497,43 @@ impl<'a> Database<'a> {
                 let width = plan
                     .columns
                     .len();
-                if plan
+                // A computed value: the test compares it with the attribute
+                // around it.
+                if let Some(items) = plan
                     .compute
-                    .is_some()
+                    .take()
                 {
-                    return Err(Error::Expression(
-                        "an IN subquery returns an attribute, not an expression".into(),
-                    ));
+                    let [(bound, item, domain)] = &items[..] else {
+                        return Err(Error::NotOneAttribute(items.len()));
+                    };
+                    if *domain != env[index].1 {
+                        return Err(Error::DifferentDomains {
+                            left: env[index]
+                                .0
+                                .clone(),
+                            right: item
+                                .name
+                                .clone(),
+                        });
+                    }
+                    let outer = crate::expr::Bound::Attribute(width + index);
+                    let written = crate::expr::Cond::Compare(
+                        item.expr
+                            .clone(),
+                        None,
+                        crate::expr::Expr::Attribute(
+                            env[index]
+                                .0
+                                .clone(),
+                        ),
+                    );
+                    plan.filters
+                        .push(Filter::Expr(
+                            crate::expr::BoundCond::Compare(bound.clone(), None, outer),
+                            written,
+                        ));
+                    plan.distinct = false;
+                    return Ok(self.exists(*negated, plan, ordered));
                 }
                 let given = match &plan.project {
                     Some(project) => project.clone(),
@@ -9219,6 +9249,42 @@ mod tests {
                 ),
                 vec!["1983"]
             );
+            // IN compares the computed value with the attribute around it.
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT key FROM computers WHERE year IN (SELECT since + 6 FROM makers)"
+                ),
+                vec!["c64"]
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT key FROM computers WHERE year NOT IN (SELECT since + 6 FROM makers)"
+                ),
+                vec!["apple-ii"]
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT key FROM makers WHERE key IN (SELECT lower(maker) FROM computers)"
+                ),
+                vec!["apple", "commodore"]
+            );
+            assert!(matches!(
+                run(
+                    &db,
+                    "SELECT key FROM computers WHERE year IN (SELECT upper(key) FROM makers)"
+                ),
+                Err(Error::DifferentDomains { .. })
+            ));
+            assert!(matches!(
+                run(
+                    &db,
+                    "SELECT key FROM computers WHERE year IN (SELECT since, since + 1 FROM makers)"
+                ),
+                Err(Error::NotOneAttribute(2))
+            ));
             let plan = plan_of(&db, "SELECT year + 1 AS next FROM computers");
             assert!(plan.starts_with("Project year + 1 AS next"), "{plan}");
             assert!(matches!(

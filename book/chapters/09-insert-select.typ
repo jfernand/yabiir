@@ -222,6 +222,3 @@ That's `INSERT … SELECT`: the query's answer, inserted as one relation.
   [Measured: copying 20 rows row by row, 1,235 of 1,301 crash points leave a partial copy. As one
    statement, none do.],
 )
-
-#todo(
-)

@@ -351,6 +351,30 @@ from before names a row that may have changed since. That costs an index scan a 
 wrong answer, because the scan tests every row it gets. `DROP INDEX` on a foreign key is refused,
 since the key's own checks read the entries.
 
+An attribute that `ALTER TABLE` adds, as in @ch-tables, can be `INDEXED` from the start. Its catalog
+batch marks it `indexing`, and the entries are built as `CREATE INDEX` builds them. Every row there is
+gets the default, so at first every entry has the same value:
+
+#output(title: "$ sql DIR \"…\" --sorted", size: 6.2pt)[```
+ALTER TABLE computers ADD price INTEGER DEFAULT 0 INDEXED
+altered computers
+
+UPDATE computers SET price = 595 WHERE key = 'c7'
+updated 1 row
+rows visited: 1
+
+SELECT key, price FROM computers WHERE price > 0
+plan:
+  From computers (table 1)
+    Project key, price
+      IndexScan price > 0 (scan: the index on price, then a get per entry)
+ key | price
+-----+-------
+ c7  | 595
+(1 row)
+rows visited: 2
+```]
+
 == Inverted indices
 
 An _inverted index_ is the secondary index of a search engine, with many entries per record. Each
@@ -408,8 +432,8 @@ That's a secondary index: one more table, paid for on every write.
 
 // chapter-status:begin
 // stage: research-done
-// revision: 12
-// body: 8ed5604bad6c
+// revision: 13
+// body: ac5ab5da2cf5
 // activity: 2026-11-22 | r5 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r5 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r5 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

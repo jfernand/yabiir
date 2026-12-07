@@ -363,8 +363,10 @@ an extension, with grouping defined over sets so it doesn't smuggle bags back in
   through their layout (defaults for missing ids, conversion for changed domains). `REWRITE` re-encodes
   rows in earlier layouts page by page with version checks, then drops the `was` clauses. Index entries
   are named by attribute id. `RENAME TO` moves the catalog row and rewrites tables referencing it (2026-12-07).
-  Not yet: ADD with REFERENCES/INDEXED, TYPE on an indexed
-  attribute.
+  `ADD … DEFAULT d INDEXED` and `ADD … DEFAULT d REFERENCES t [ON DELETE CASCADE]` mark the attribute
+  `indexing` in the catalog batch (a foreign key also checks that `d` names a row of `t`, and touches
+  `t`'s catalog row), then build entries as `CREATE INDEX` does; until then deletes find referencing
+  rows by a scan. Not yet: TYPE on an attribute with entries (drop the index, change, re-create).
 - `CREATE TABLE` takes `DEFAULT literal` (not on the key); `INSERT INTO t (attributes) VALUES …` and
   `… SELECT` fill the attributes left out from their defaults (2026-12-07, Chapter 9).
 

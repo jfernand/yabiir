@@ -99,11 +99,15 @@ pub enum Statement {
 /// What `ALTER TABLE` changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Alteration {
-    /// `ADD [COLUMN] name domain DEFAULT literal`.
+    /// `ADD [COLUMN] name domain DEFAULT literal [INDEXED] [REFERENCES
+    /// table [ON DELETE CASCADE]]`.
     Add {
         name: String,
         domain: Domain,
         default: Datum,
+        indexed: bool,
+        /// The table it references, and whether deletes there cascade.
+        references: Option<(String, bool)>,
     },
     /// `DROP [COLUMN] name`.
     Drop(String),
@@ -448,10 +452,29 @@ fn alter(p: &mut Parser) -> Result<Statement, ParseError> {
         let domain = domain_word(p)?;
         p.expect_word("DEFAULT")?;
         let default = table::literal(p)?;
+        let indexed = p.is_word("INDEXED");
+        if indexed {
+            p.advance();
+        }
+        let references = if p.is_word("REFERENCES") {
+            p.advance();
+            let target = table::name(p, "a table")?.to_ascii_lowercase();
+            let cascade = p.is_word("ON");
+            if cascade {
+                p.advance();
+                p.expect_word("DELETE")?;
+                p.expect_word("CASCADE")?;
+            }
+            Some((target, cascade))
+        } else {
+            None
+        };
         Alteration::Add {
             name,
             domain,
             default,
+            indexed,
+            references,
         }
     } else if p.is_word("DROP") {
         p.advance();
@@ -1078,12 +1101,16 @@ impl Table {
     /// complete index, or a foreign key, whose entries are kept from the
     /// table's start.
     fn readable(&self, i: usize) -> bool {
-        self.indexed
+        !self
+            .building
             .contains(&i)
-            || self
-                .references
-                .iter()
-                .any(|(j, _)| *j == i)
+            && (self
+                .indexed
+                .contains(&i)
+                || self
+                    .references
+                    .iter()
+                    .any(|(j, _)| *j == i))
     }
 
     /// The attributes whose index entries a write keeps: the foreign keys,
@@ -1347,8 +1374,19 @@ fn altered(table: &Table, change: &Alteration) -> Result<(Table, Option<i64>), E
             name,
             domain,
             default,
+            indexed,
+            references,
         } => {
             free(name)?;
+            if references.is_some() && *domain != Domain::Text {
+                return Err(Error::ReferenceDomain {
+                    attribute: name.clone(),
+                    table: references
+                        .as_ref()
+                        .map(|(t, _)| t.clone())
+                        .unwrap_or_default(),
+                });
+            }
             if default.domain() != *domain {
                 return Err(Error::Domain {
                     field: name.clone(),
@@ -1377,6 +1415,21 @@ fn altered(table: &Table, change: &Alteration) -> Result<(Table, Option<i64>), E
                 .push(id);
             h.defaults
                 .push((id, default.clone()));
+            // Its entries are built after the catalog changes; until then
+            // writes keep them, and reads don't use them.
+            let i = columns.len() - 1;
+            if *indexed || references.is_some() {
+                out.building
+                    .push(i);
+            }
+            if let Some((target, cascade)) = references {
+                out.references
+                    .push((i, target.clone()));
+                if *cascade {
+                    out.cascade
+                        .push(i);
+                }
+            }
         }
         Alteration::Drop(name) => {
             let i = attribute(name)?;
@@ -2156,12 +2209,19 @@ impl<'a> Database<'a> {
             table
                 .building
                 .remove(at);
-            table
-                .indexed
-                .push(i);
-            table
-                .indexed
-                .sort_unstable();
+            // A foreign key's entries are read as an index already.
+            if !table
+                .references
+                .iter()
+                .any(|(j, _)| *j == i)
+            {
+                table
+                    .indexed
+                    .push(i);
+                table
+                    .indexed
+                    .sort_unstable();
+            }
             Ok(true)
         })?;
         Ok(count)
@@ -2222,6 +2282,56 @@ impl<'a> Database<'a> {
                     });
                 }
             }
+            // A new foreign key: every row there is gets the default, so it
+            // has to name a row of the table referenced, and that table is
+            // rewritten as it is, as `CREATE TABLE` does, so a `DROP TABLE`
+            // of it conflicts with this batch.
+            let mut named = None;
+            if let Alteration::Add {
+                name: attribute,
+                default: Datum::Text(default),
+                references: Some((target, _)),
+                ..
+            } = change
+            {
+                let target = if *target == table.name {
+                    table.clone()
+                } else {
+                    let other = self.writable(target)?;
+                    let key = self.catalog_key(&other.name);
+                    let Some(current) = self
+                        .store
+                        .get_versioned(&key)?
+                    else {
+                        return Err(Error::UnknownTable(target.clone()));
+                    };
+                    batch.push(Op::Check {
+                        key: key.clone(),
+                        cond: Cond::Version(current.version),
+                    });
+                    batch.push(Op::Put {
+                        key,
+                        value: current.value,
+                    });
+                    other
+                };
+                named = Some((
+                    batch.len(),
+                    Error::UnknownReference {
+                        attribute: attribute.clone(),
+                        table: target
+                            .name
+                            .clone(),
+                        key: default.clone(),
+                    },
+                ));
+                batch.push(Op::Check {
+                    key: self
+                        .extent(&target)
+                        .key(default),
+                    cond: Cond::Exists,
+                });
+            }
             batch.push(self.catalog_row(&altered)?);
             match self
                 .store
@@ -2232,7 +2342,14 @@ impl<'a> Database<'a> {
                     done = Some((altered, gone));
                     break;
                 }
-                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(yabiir::Error::ConditionFailed { index }) => {
+                    if let Some((at, missing)) = named
+                        && index == at
+                    {
+                        return Err(missing);
+                    }
+                    back_off(attempt);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -2242,6 +2359,18 @@ impl<'a> Database<'a> {
         if let Some(id) = gone {
             // The entries of the attribute that went, if it had any.
             self.delete_entries(&key, &table, id)?;
+        }
+        // An attribute added with an index or a foreign key: its entries,
+        // built as `CREATE INDEX` builds them, from the rows there are.
+        if let Alteration::Add {
+            name: attribute,
+            indexed,
+            references,
+            ..
+        } = change
+            && (*indexed || references.is_some())
+        {
+            self.create_index(&table.name, attribute)?;
         }
         if !rewrite {
             return Ok(None);
@@ -4965,6 +5094,7 @@ impl Constraints<'_, '_> {
             .db
             .use_index
             && order == KeyOrder::Sorted
+            && other.readable(i)
         {
             // The entries of the index for this value: a range. Its own
             // entry, if the row names itself, is one of them.
@@ -9179,6 +9309,122 @@ mod tests {
                 ),
                 ["computers|maker text references companies, year integer"]
             );
+        }
+    }
+
+    #[test]
+    fn an_added_attribute_can_be_indexed_or_a_foreign_key() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+            run(&db, "CREATE TABLE computers (year INTEGER)").unwrap();
+            run(&db, "INSERT INTO makers VALUES ('commodore', 1954)").unwrap();
+            run(&db, "INSERT INTO makers VALUES ('apple', 1976)").unwrap();
+            for n in 0..50 {
+                run(
+                    &db,
+                    &format!(
+                        "INSERT INTO computers VALUES ('m{n:02}', {})",
+                        1970 + n % 20
+                    ),
+                )
+                .unwrap();
+            }
+            // An index on a new attribute holds every row's default.
+            run(
+                &db,
+                "ALTER TABLE computers ADD price INTEGER DEFAULT 0 INDEXED",
+            )
+            .unwrap();
+            run(&db, "UPDATE computers SET price = 999 WHERE key = 'm07'").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key FROM computers WHERE price = 999"),
+                ["m07"]
+            );
+            assert_eq!(
+                rows(&db, "SELECT key FROM computers WHERE price = 0").len(),
+                49
+            );
+            if order == KeyOrder::Sorted {
+                let plan = plan_of(&db, "SELECT key FROM computers WHERE price = 999");
+                assert!(plan.contains("IndexScan price"), "{plan}");
+            }
+            // A foreign key's default has to name a row: every row gets it.
+            assert!(matches!(
+                run(&db, "ALTER TABLE computers ADD maker TEXT DEFAULT 'atari' REFERENCES makers"),
+                Err(Error::UnknownReference { key, .. }) if key == "atari"
+            ));
+            assert!(matches!(
+                run(
+                    &db,
+                    "ALTER TABLE computers ADD maker INTEGER DEFAULT 1 REFERENCES makers"
+                ),
+                Err(Error::ReferenceDomain { .. })
+            ));
+            assert!(matches!(
+                run(
+                    &db,
+                    "ALTER TABLE computers ADD maker TEXT DEFAULT 'apple' REFERENCES consoles"
+                ),
+                Err(Error::UnknownTable(_))
+            ));
+            run(
+                &db,
+                "ALTER TABLE computers ADD maker TEXT DEFAULT 'commodore' REFERENCES makers",
+            )
+            .unwrap();
+            let catalog = rows(&db, "SELECT attributes FROM tables WHERE key = 'computers'");
+            assert!(
+                catalog[0].contains("price integer id 2 default 0 indexed")
+                    && catalog[0].contains("maker text id 3 default 'commodore' references makers"),
+                "{catalog:?}"
+            );
+            assert!(matches!(
+                run(&db, "DELETE FROM makers WHERE key = 'commodore'"),
+                Err(Error::StillReferenced { .. })
+            ));
+            assert!(matches!(
+                run(
+                    &db,
+                    "INSERT INTO computers VALUES ('vic', 1980, 0, 'atari')"
+                ),
+                Err(Error::UnknownReference { .. })
+            ));
+            run(
+                &db,
+                "UPDATE computers SET maker = 'apple' WHERE year < 1990",
+            )
+            .unwrap();
+            assert!(matches!(
+                run(&db, "DELETE FROM makers WHERE key = 'apple'"),
+                Err(Error::StillReferenced { .. })
+            ));
+            run(
+                &db,
+                "UPDATE computers SET maker = 'apple' WHERE year >= 1980",
+            )
+            .unwrap();
+            // No row names commodore now: it can go.
+            run(&db, "DELETE FROM makers WHERE key = 'commodore'").unwrap();
+            // ON DELETE CASCADE, on a table that references itself.
+            run(&db, "CREATE TABLE lines (since INTEGER)").unwrap();
+            run(&db, "INSERT INTO lines VALUES ('pet', 1977)").unwrap();
+            run(&db, "INSERT INTO lines VALUES ('cbm', 1980)").unwrap();
+            run(
+                &db,
+                "ALTER TABLE lines ADD parent TEXT DEFAULT 'pet' REFERENCES lines ON DELETE CASCADE",
+            )
+            .unwrap();
+            run(&db, "DELETE FROM lines WHERE key = 'pet'").unwrap();
+            assert!(rows(&db, "SELECT key FROM lines").is_empty());
+            drop(db);
+            let db = Database::open(&store).unwrap();
+            assert!(matches!(
+                run(&db, "DELETE FROM makers WHERE key = 'apple'"),
+                Err(Error::StillReferenced { .. })
+            ));
         }
     }
 

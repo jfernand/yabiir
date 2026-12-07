@@ -56,6 +56,9 @@ q "INSERT INTO ports VALUES ('c64-cartridge', 'c64', 'cartridge port')"
 q "SELECT * FROM tables" --sorted
 q "DELETE FROM computers WHERE key = 'c64'"
 q "SELECT key FROM ports"
+q "ALTER TABLE wanted ADD made_by TEXT DEFAULT 'acorn' REFERENCES makers"
+q "ALTER TABLE wanted ADD made_by TEXT DEFAULT 'commodore' REFERENCES makers"
+q "DELETE FROM makers WHERE key = 'commodore'"
 echo "\$ reference-race DIR"; $B/reference-race "$1/race"
 echo
 echo "\$ delete-cost DIR"; $B/delete-cost "$1/delete-cost"

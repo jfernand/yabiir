@@ -191,6 +191,15 @@ plan:
 (0 rows)
 rows visited: 20
 
+$ sql DIR "ALTER TABLE wanted ADD made_by TEXT DEFAULT 'acorn' REFERENCES makers"
+error: made_by references makers, which has no key 'acorn'
+
+$ sql DIR "ALTER TABLE wanted ADD made_by TEXT DEFAULT 'commodore' REFERENCES makers"
+altered wanted
+
+$ sql DIR "DELETE FROM makers WHERE key = 'commodore'"
+error: 'commodore' in makers is still referenced by wanted.made_by
+
 $ reference-race DIR
 hold     rounds  insert   delete   both  dangling
 exists     1000       30      910     60        60

@@ -313,6 +313,23 @@ The touch still works. An insert of a port for a computer that's going rewrites 
 so the delete's check of that row fails, and the delete starts over and finds the new port. A change
 of key isn't a delete, so `ON DELETE CASCADE` doesn't apply to it, and it's still refused.
 
+`ALTER TABLE … ADD`, from @ch-tables, can add a foreign key too. Every row there is gets the default,
+so the default has to name a row of the table referenced: the catalog's batch checks that it does, and
+rewrites that table's row in the catalog, as `CREATE TABLE` does, so a `DROP TABLE` of it conflicts.
+Then the entries are built, as an index's are, and until they are a delete looks for the rows that
+name it by reading the table:
+
+#output(title: "$ sql DIR \"…\"", size: 6.2pt)[```
+ALTER TABLE wanted ADD made_by TEXT DEFAULT 'acorn' REFERENCES makers
+error: made_by references makers, which has no key 'acorn'
+
+ALTER TABLE wanted ADD made_by TEXT DEFAULT 'commodore' REFERENCES makers
+altered wanted
+
+DELETE FROM makers WHERE key = 'commodore'
+error: 'commodore' in makers is still referenced by computers.maker
+```]
+
 A cascade is easy to declare and hard to see. The statement names one row, and the answer says how
 many more went. The book's tables keep refusing, so that a delete deletes what it names.
 

@@ -156,3 +156,20 @@ plan:
 (2 rows)
 rows visited: 56
 
+$ sql DIR "ALTER TABLE computers ADD price INTEGER DEFAULT 0 INDEXED" --sorted
+altered computers
+
+$ sql DIR "UPDATE computers SET price = 595 WHERE key = 'c7'" --sorted
+updated 1 row
+rows visited: 1
+
+$ sql DIR "SELECT key, price FROM computers WHERE price > 0" --sorted
+plan:
+  From computers (table 1)
+    Project key, price
+      IndexScan price > 0 (scan: the index on price, then a get per entry)
+ key | price
+-----+-------
+ c7  | 595
+(1 row)
+rows visited: 2

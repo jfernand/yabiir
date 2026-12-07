@@ -111,6 +111,8 @@ pub enum Alteration {
     Rename { from: String, to: String },
     /// `ALTER [COLUMN] name TYPE domain`.
     Type { name: String, domain: Domain },
+    /// `RENAME TO new`: the table's own name.
+    RenameTable(String),
 }
 
 /// `CREATE TABLE name (attributes)`.
@@ -456,6 +458,15 @@ fn alter(p: &mut Parser) -> Result<Statement, ParseError> {
         Alteration::Drop(column(p)?)
     } else if p.is_word("RENAME") {
         p.advance();
+        if p.is_word("TO") {
+            p.advance();
+            let to = table::name(p, "a table")?.to_ascii_lowercase();
+            return Ok(Statement::Alter {
+                table,
+                change: Alteration::RenameTable(to),
+                rewrite: false,
+            });
+        }
         let from = column(p)?;
         p.expect_word("TO")?;
         let to = table::name(p, "an attribute")?.to_ascii_lowercase();
@@ -1331,7 +1342,7 @@ fn altered(table: &Table, change: &Alteration) -> Result<(Table, Option<i64>), E
     h.current = next;
     let mut gone = None;
     match change {
-        Alteration::Rename { .. } => unreachable!("handled above"),
+        Alteration::Rename { .. } | Alteration::RenameTable(_) => unreachable!("handled above"),
         Alteration::Add {
             name,
             domain,
@@ -2172,6 +2183,10 @@ impl<'a> Database<'a> {
         change: &Alteration,
         rewrite: bool,
     ) -> Result<Option<usize>, Error> {
+        if let Alteration::RenameTable(to) = change {
+            self.rename_table(name, to)?;
+            return Ok(None);
+        }
         let key = self.catalog_key(&name.to_ascii_lowercase());
         let mut done = None;
         for attempt in 0..WRITE_ATTEMPTS {
@@ -2326,6 +2341,81 @@ impl<'a> Database<'a> {
                 .wait()
             {
                 Ok(_) => return Ok(Some(rewritten)),
+                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+    }
+
+    /// Rename a table. Its rows and index entries are under its id, so only
+    /// the catalog changes, in one batch: the row under the old name goes,
+    /// with a check of its version; a row under the new name goes in, with
+    /// a check that there was none; and each table with a foreign key to it
+    /// is rewritten to name the new one, with a check of its version too. A
+    /// write planned with the old name fails its check of the catalog row
+    /// and is planned again, and finds no such table.
+    pub fn rename_table(&self, name: &str, to: &str) -> Result<(), Error> {
+        let to = to.to_ascii_lowercase();
+        if to == CATALOG {
+            return Err(Error::TableExists(to));
+        }
+        for attempt in 0..WRITE_ATTEMPTS {
+            let table = self.writable(name)?;
+            if table.name == to {
+                return Ok(());
+            }
+            let from = table
+                .name
+                .clone();
+            let rename = |t: &mut Table| {
+                for (_, target) in &mut t.references {
+                    if *target == from {
+                        target.clone_from(&to);
+                    }
+                }
+            };
+            let mut renamed = table.clone();
+            renamed
+                .name
+                .clone_from(&to);
+            rename(&mut renamed);
+            let old = self.catalog_key(&from);
+            let mut batch = vec![
+                Op::Check {
+                    key: old.clone(),
+                    cond: Cond::Version(table.version),
+                },
+                Op::Check {
+                    key: self.catalog_key(&to),
+                    cond: Cond::Absent,
+                },
+                Op::Delete { key: old },
+                self.catalog_row(&renamed)?,
+            ];
+            let mut seen = vec![table.id];
+            for (other, _) in self.referencing(&from)? {
+                if seen.contains(&other.id) {
+                    continue;
+                }
+                seen.push(other.id);
+                let mut other = other;
+                batch.push(Op::Check {
+                    key: self.catalog_key(&other.name),
+                    cond: Cond::Version(other.version),
+                });
+                rename(&mut other);
+                batch.push(self.catalog_row(&other)?);
+            }
+            match self
+                .store
+                .write_batch(batch)
+                .wait()
+            {
+                Ok(_) => return Ok(()),
+                Err(yabiir::Error::ConditionFailed { index: 1 }) => {
+                    return Err(Error::TableExists(to));
+                }
                 Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
                 Err(e) => return Err(e.into()),
             }
@@ -4763,9 +4853,18 @@ impl<'a> Database<'a> {
                 table,
                 change,
                 rewrite,
-            } => Outcome::Altered {
-                rewritten: self.alter_table(table, change, *rewrite)?,
-                table: table.clone(),
+            } => match change {
+                Alteration::RenameTable(to) => {
+                    self.rename_table(table, to)?;
+                    Outcome::Altered {
+                        table: to.clone(),
+                        rewritten: None,
+                    }
+                }
+                _ => Outcome::Altered {
+                    rewritten: self.alter_table(table, change, *rewrite)?,
+                    table: table.clone(),
+                },
             },
             Statement::DropIndex { table, attribute } => Outcome::IndexDropped {
                 entries: self.drop_index(table, attribute)?,
@@ -9000,6 +9099,86 @@ mod tests {
                 run(&db, "SELECT year || maker FROM computers"),
                 Err(Error::Expression(_))
             ));
+        }
+    }
+
+    #[test]
+    fn a_renamed_table_keeps_its_rows_indexes_and_the_foreign_keys_to_it() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            for text in [
+                "CREATE TABLE makers (since INTEGER INDEXED)",
+                "CREATE TABLE computers (maker TEXT REFERENCES makers, year INTEGER)",
+                "CREATE TABLE lines (parent TEXT REFERENCES lines)",
+                "INSERT INTO makers VALUES ('apple', 1976)",
+                "INSERT INTO makers VALUES ('commodore', 1954)",
+                "INSERT INTO computers VALUES ('c64', 'commodore', 1982)",
+                "INSERT INTO lines VALUES ('pet', 'pet')",
+            ] {
+                run(&db, text).unwrap();
+            }
+            let before = plan_of(&db, "SELECT key FROM makers WHERE since < 1960");
+            assert!(matches!(
+                run(&db, "ALTER TABLE makers RENAME TO companies").unwrap(),
+                Outcome::Altered { table, rewritten: None } if table == "companies"
+            ));
+            run(&db, "ALTER TABLE lines RENAME TO families").unwrap();
+            assert!(matches!(
+                run(&db, "SELECT * FROM makers"),
+                Err(Error::UnknownTable(_))
+            ));
+            assert_eq!(
+                rows(&db, "SELECT key FROM companies WHERE since < 1960"),
+                ["commodore"]
+            );
+            // The same plan: the index is under the table's id.
+            assert_eq!(
+                plan_of(&db, "SELECT key FROM companies WHERE since < 1960"),
+                before.replace("makers", "companies")
+            );
+            assert_eq!(
+                rows(&db, "SELECT key FROM companies WHERE since > 1960"),
+                ["apple"]
+            );
+            assert_eq!(rows(&db, "SELECT key FROM families"), ["pet"]);
+            // The foreign keys name the new table, the one to itself too.
+            assert!(matches!(
+                run(&db, "INSERT INTO computers VALUES ('vic-20', 'atari', 1980)"),
+                Err(Error::UnknownReference { table, .. }) if table == "companies"
+            ));
+            assert!(matches!(
+                run(&db, "DELETE FROM companies WHERE key = 'commodore'"),
+                Err(Error::StillReferenced { .. })
+            ));
+            run(&db, "INSERT INTO families VALUES ('vic', 'pet')").unwrap();
+            assert!(matches!(
+                run(&db, "ALTER TABLE companies RENAME TO computers"),
+                Err(Error::TableExists(_))
+            ));
+            assert!(run(&db, "ALTER TABLE tables RENAME TO c").is_err());
+            assert!(matches!(
+                run(&db, "ALTER TABLE companies RENAME TO tables"),
+                Err(Error::TableExists(_))
+            ));
+            // It's all in the catalog.
+            drop(db);
+            let db = Database::open(&store).unwrap();
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT c.key, m.since FROM computers c, companies m WHERE c.maker = m.key"
+                ),
+                ["c64|1954"]
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT key, attributes FROM tables WHERE key = 'computers'"
+                ),
+                ["computers|maker text references companies, year integer"]
+            );
         }
     }
 

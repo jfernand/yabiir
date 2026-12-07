@@ -370,6 +370,43 @@ layouts out of the catalog: no row is in them any more, since every write after 
 was in the new layout. That leaves `layout 3` alone. The key can't change, because it's what the rows
 are found by.
 
+The table's own name is in the catalog alone. Its rows are filed under its id, so `RENAME TO` moves
+the catalog row from one key to another, in one batch with a check that the old row is the one read
+and that no table has the new name. A table whose foreign key names this one, as in
+@ch-foreign-keys, has its row rewritten in the same batch:
+
+#output(title: "$ sql DIR \"…\"", size: 6.2pt)[```
+ALTER TABLE computers RENAME TO machines
+altered machines
+
+SELECT key, id FROM tables
+plan:
+  From tables (table 0)
+    Project key, id
+      FullScan (fold: every row of every table)
+ key      | id
+----------+----
+ consoles | 2
+ tables   | 0
+ machines | 1
+(3 rows)
+rows visited: 15
+
+SELECT key, released FROM machines WHERE key = 'c64'
+plan:
+  From machines (table 1)
+    Project key, released
+      Get 'c64' (get: one lookup)
+ key | released
+-----+----------
+ c64 | 1982
+(1 row)
+rows visited: 1
+
+SELECT * FROM computers
+error: no table named computers
+```]
+
 A write that read the catalog before the change, and goes in after, would write a row in a layout the
 table no longer has. So every write's batch also checks the version of its table's row in the
 catalog, as it was when the statement was planned, and a write that fails that check is planned
@@ -626,8 +663,8 @@ others.
 )
 // chapter-status:begin
 // stage: research-done
-// revision: 7
-// body: 0893999c0f99
+// revision: 8
+// body: 25f3d12e578e
 // activity: 2026-12-02 | r1 | stage | yabiir | note | tracking started at research-done
 // activity: 2026-12-02 | r1 | stage | yabiir | note | new chapter, not reviewed by the author
 // chapter-status:end

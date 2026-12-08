@@ -183,8 +183,8 @@ Not an operator: the fix for step 4's slow σ on non-key attributes.
   steps (mark `indexing`; per-row version-checked entry pages; mark `indexed`), made safe by every
   write checking its table's catalog row version and re-planning on `CatalogChanged`. The planner
   uses a complete declared index in a sorted store for a literal `=`/range test when entries × 3
-  (counted in the keydir) < the table's rows, in single-table queries and below joins. Not yet:
-  `DROP INDEX`, DELETE/UPDATE through an index, FK entries used without `CREATE INDEX`.
+  (counted in the keydir) < the table's rows, in single-table queries and below joins. Later:
+  `DROP INDEX` and DELETE/UPDATE through an index; a foreign key's entries are read like an index's.
 
 ### 6. × — Cartesian product, and ρ — rename
 

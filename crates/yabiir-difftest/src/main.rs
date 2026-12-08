@@ -180,6 +180,10 @@ impl Driver {
                     .map(|(k, v)| (k.into(), v.into()))
                     .collect(),
             ),
+            Command::Count { start, end } => Value::Count(
+                self.store()?
+                    .count(bound(&start), bound(&end)),
+            ),
             Command::ScanPage {
                 start,
                 end,

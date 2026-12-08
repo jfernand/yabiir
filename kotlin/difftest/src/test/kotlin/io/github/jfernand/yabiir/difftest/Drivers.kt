@@ -152,6 +152,7 @@ class KotlinDriver : Driver {
                         JsonArray(listOf(JsonPrimitive(hex(k)), JsonPrimitive(hex(v))))
                     },
                 )
+            "count" -> JsonPrimitive(store().count(bound(c["start"]), bound(c["end"])))
             "scan_page" -> {
                 val direction = if (flag("reverse")) Direction.REVERSE else Direction.FORWARD
                 JsonArray(

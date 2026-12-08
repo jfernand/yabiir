@@ -144,4 +144,30 @@ class ScanTest {
             assertTrue(db.scanPage(Bound.Unbounded, Bound.Unbounded, Direction.REVERSE, 0).isEmpty())
         }
     }
+
+    @Test
+    fun `count agrees with scan in either order`() {
+        val bounds =
+            listOf(
+                Bound.Unbounded to Bound.Unbounded,
+                Bound.Included(b("b")) to Bound.Excluded(b("j")),
+                Bound.Excluded(b("apple-ii")) to Bound.Included(b("ibm-pc")),
+                Bound.Included(b("c")) to Bound.Excluded(b("d")),
+                Bound.Included(b("zz")) to Bound.Unbounded,
+            )
+        val expected =
+            openEngine(dir, sorted).use { db ->
+                computers(db)
+                db.delete(b("c64"))
+                bounds.map { (start, end) ->
+                    val n = db.scan(start, end).size
+                    assertEquals(n, db.count(start, end))
+                    n
+                }
+            }
+        assertEquals(listOf(4, 2, 2, 0, 0), expected)
+        openEngine(dir).use { hashed ->
+            bounds.zip(expected).forEach { (range, n) -> assertEquals(n, hashed.count(range.first, range.second)) }
+        }
+    }
 }

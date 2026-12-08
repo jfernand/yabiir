@@ -73,6 +73,20 @@ public class Keydir(public val order: KeyOrder = KeyOrder.HASHED) {
         }
     }
 
+    /**
+     * How many keys lie between [start] and [end]. A sorted keydir counts
+     * the range; a hashed one tests every key against the bounds.
+     */
+    public fun count(start: Bound, end: Bound): Int {
+        range(start, end)?.let { return it.size }
+        val s = start.key()
+        val e = end.key()
+        return map.keys.count { k ->
+            (s == null || (if (start is Bound.Included) k >= s else k > s)) &&
+                (e == null || (if (end is Bound.Included) k <= e else k < e))
+        }
+    }
+
     /** Point [key] at [new] if it still points at [expectedOld]. */
     public fun casRepoint(key: ByteArray, expectedOld: KeydirEntry, new: KeydirEntry): Boolean {
         val k = Key(key)

@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.long
 import net.jqwik.api.Arbitraries
 import net.jqwik.api.Arbitrary
@@ -36,6 +37,8 @@ sealed interface Step {
     data object Fold : Step
 
     data class Scan(val start: Bnd, val end: Bnd) : Step
+
+    data class Count(val start: Bnd, val end: Bnd) : Step
 
     data class ScanPage(val start: Bnd, val end: Bnd, val reverse: Boolean, val limit: Int) : Step
 
@@ -181,6 +184,7 @@ class DifferentialTest {
             Tuple.of(1, Arbitraries.just(Step.ListKeys)),
             Tuple.of(1, Arbitraries.just(Step.Fold)),
             Tuple.of(1, Combinators.combine(bounds(), bounds()).`as` { s, e -> Step.Scan(s, e) }),
+            Tuple.of(1, Combinators.combine(bounds(), bounds()).`as` { s, e -> Step.Count(s, e) }),
             Tuple.of(
                 2,
                 Combinators.combine(bounds(), bounds(), Arbitraries.of(true, false), Arbitraries.integers().between(0, 5))
@@ -287,6 +291,12 @@ private class Session(private val h: Harness, private val run: Run) {
                 val reply = h.run(cmd("scan", "start" to step.start.json(), "end" to step.end.json()))
                 if (!sorted) check(reply["err"]?.str == "Unordered") { "scan of a hashed store: $reply" }
             }
+            is Step.Count -> {
+                val reply = h.run(cmd("count", "start" to step.start.json(), "end" to step.end.json()))
+                // Lowercase hex of equal width per byte sorts as the bytes do.
+                val expected = model.keys.count { step.start.admits(it, below = false) && step.end.admits(it, below = true) }
+                check(!isModelTrusted || reply["ok"]?.jsonPrimitive?.int == expected) { "count: $reply vs model $expected" }
+            }
             is Step.ScanPage -> {
                 val reply = h.run(cmd("scan_page", "start" to step.start.json(), "end" to step.end.json(), "reverse" to step.reverse, "limit" to step.limit))
                 if (!sorted) check(reply["err"]?.str == "Unordered") { "scan_page of a hashed store: $reply" }
@@ -364,6 +374,15 @@ private class Session(private val h: Harness, private val run: Run) {
         h.run(cmd("fold"))
         maxVersion = 0
     }
+
+    /** Whether the hex key [k] is on the right side of this bound: below it for an end. */
+    private fun Bnd.admits(k: String, below: Boolean): Boolean {
+        val b = this.k?.let { hexOf(it.b) } ?: return true
+        val c = k.compareTo(b)
+        return if (below) c < 0 || (inclusive && c == 0) else c > 0 || (inclusive && c == 0)
+    }
+
+    private fun hexOf(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
     private fun Bnd.json(): Any? = k?.let { mapOf((if (inclusive) "incl" else "excl") to it.b) }
 }

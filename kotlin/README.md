@@ -74,7 +74,7 @@ commands, and checks after every command that:
 
 jqwik generates the runs:
 - puts, deletes, gets and batches with checks
-- scans and pages
+- scans, pages and counts
 - merges, syncs, and reopens in another key order or read-only
 - crashes that cut a data file, flipped bits, and *swaps*, where each engine reopens
   the other's directory

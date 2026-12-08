@@ -16,6 +16,7 @@
 //! fold                                                              -> [[key, value]]
 //! scan        {start, end}                                          -> [[key, value]]
 //! scan_page   {start, end, reverse, limit}                          -> [[key, value, version]]
+//! count       {start, end}                                          -> n
 //! seed_v1     {dir, file_id, entries: [{k, v, tombstone, ts}]}      -> null
 //! ```
 //!
@@ -69,6 +70,10 @@ pub enum Command {
     ListKeys,
     Fold,
     Scan {
+        start: Option<KeyBound>,
+        end: Option<KeyBound>,
+    },
+    Count {
         start: Option<KeyBound>,
         end: Option<KeyBound>,
     },
@@ -170,6 +175,7 @@ impl Reply {
 pub enum Value {
     Null,
     Version(u64),
+    Count(usize),
     Bytes(Hex),
     Versioned { value: Hex, version: u64 },
     Keys(Vec<Hex>),

@@ -463,9 +463,9 @@ pub enum Error {
     Arithmetic(String),
     /// `ALTER TABLE … DROP` of a table's only attribute after its key.
     LastAttribute(String),
-    /// A change of domain of an attribute with index entries, which hold
-    /// its values in the old domain.
-    IndexedAttribute(String),
+    /// A change of domain of a foreign key, whose domain is the key's of
+    /// the table it references.
+    ForeignKeyType(String),
     /// `DROP TABLE` of a table another table's foreign key references.
     TableReferenced {
         table: String,
@@ -574,10 +574,10 @@ impl fmt::Display for Error {
             Error::Expression(why) => f.write_str(why),
             Error::Arithmetic(why) => f.write_str(why),
             Error::LastAttribute(t) => write!(f, "{t} needs an attribute besides its key"),
-            Error::IndexedAttribute(a) => {
+            Error::ForeignKeyType(a) => {
                 write!(
                     f,
-                    "{a} has an index, which holds its values in their domain"
+                    "{a} is a foreign key, whose domain is the key's of the table it references"
                 )
             }
             Error::ForeignKeyIndex(a) => {

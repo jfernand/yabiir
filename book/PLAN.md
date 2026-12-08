@@ -366,7 +366,8 @@ an extension, with grouping defined over sets so it doesn't smuggle bags back in
   `ADD … DEFAULT d INDEXED` and `ADD … DEFAULT d REFERENCES t [ON DELETE CASCADE]` mark the attribute
   `indexing` in the catalog batch (a foreign key also checks that `d` names a row of `t`, and touches
   `t`'s catalog row), then build entries as `CREATE INDEX` does; until then deletes find referencing
-  rows by a scan. Not yet: TYPE on an attribute with entries (drop the index, change, re-create).
+  rows by a scan. TYPE of an indexed attribute takes the index out in its catalog batch, deletes the
+  entries, and builds them again in the new domain (2026-12-08, Chapter 8); a foreign key's is refused.
 - `CREATE TABLE` takes `DEFAULT literal` (not on the key); `INSERT INTO t (attributes) VALUES …` and
   `… SELECT` fill the attributes left out from their defaults (2026-12-07, Chapter 9).
 

@@ -1475,16 +1475,29 @@ fn altered(table: &Table, change: &Alteration) -> Result<(Table, Option<i64>), E
         Alteration::Type { name, domain } => {
             let i = attribute(name)?;
             if table
-                .kept()
-                .contains(&i)
+                .references
+                .iter()
+                .any(|(j, _)| *j == i)
             {
-                return Err(Error::IndexedAttribute(format!("{}.{name}", table.name)));
+                return Err(Error::ForeignKeyType(format!("{}.{name}", table.name)));
             }
             if columns[i].1 == *domain {
                 return Ok((table.clone(), None));
             }
             columns[i].1 = *domain;
             let id = h.ids[i - 1];
+            // An index holds the values in their domain: it goes in this
+            // write, its entries after it, and `alter_table` builds it again.
+            if table
+                .kept()
+                .contains(&i)
+            {
+                out.indexed
+                    .retain(|&j| j != i);
+                out.building
+                    .retain(|&j| j != i);
+                gone = Some(id);
+            }
             for (d, datum) in &mut h.defaults {
                 if *d == id {
                     *datum = table::convert(datum, *domain).ok_or_else(|| Error::Domain {
@@ -2369,6 +2382,15 @@ impl<'a> Database<'a> {
             ..
         } = change
             && (*indexed || references.is_some())
+        {
+            self.create_index(&table.name, attribute)?;
+        }
+        // An indexed attribute of a new domain: its index again, its
+        // entries now with the values in that domain.
+        if let Alteration::Type {
+            name: attribute, ..
+        } = change
+            && gone.is_some()
         {
             self.create_index(&table.name, attribute)?;
         }
@@ -8898,10 +8920,32 @@ mod tests {
                 run(&db, "ALTER TABLE computers ALTER price TYPE INTEGER"),
                 Err(Error::Domain { .. })
             ));
+            // An indexed attribute's index is built again, in the new domain.
+            run(&db, "ALTER TABLE computers ALTER released TYPE TEXT").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key FROM computers WHERE released = '1982'"),
+                ["k12"]
+            );
+            let plan = plan_of(&db, "SELECT key FROM computers WHERE released = '1982'");
+            assert_eq!(
+                plan.contains("IndexScan"),
+                order == KeyOrder::Sorted,
+                "{plan}"
+            );
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
+            assert_eq!(entries, rows_now);
             assert!(matches!(
-                run(&db, "ALTER TABLE computers ALTER released TYPE TEXT"),
-                Err(Error::IndexedAttribute(_))
+                run(&db, "ALTER TABLE computers ALTER maker TYPE INTEGER"),
+                Err(Error::ForeignKeyType(_))
             ));
+            // And back, which builds it once more.
+            run(&db, "ALTER TABLE computers ALTER released TYPE INTEGER").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key FROM computers WHERE released = 1982"),
+                ["k12"]
+            );
+            let (entries, rows_now) = index_and_rows(&db, &store, "computers", 2);
+            assert_eq!(entries, rows_now);
             // Dropping a foreign key takes its entries, and the constraint.
             let maker = encode_key(&[Datum::Integer(index_id(computers.id)), Datum::Integer(1)]);
             run(&db, "ALTER TABLE computers DROP maker").unwrap();

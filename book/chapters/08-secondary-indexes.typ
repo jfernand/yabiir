@@ -351,6 +351,14 @@ from before names a row that may have changed since. That costs an index scan a 
 wrong answer, because the scan tests every row it gets. `DROP INDEX` on a foreign key is refused,
 since the key's own checks read the entries.
 
+`ALTER … TYPE` of an indexed attribute, from @ch-tables, does both. An entry holds the value in its
+domain, and `1982` and `'1982'` have different bytes, so the old entries can't stay. The catalog
+batch that changes the domain also takes the index out, which is the drop's first step. The old
+entries go after it, and then `CREATE INDEX`'s three steps build new ones from the converted values.
+Until then the planner reads every row. An old entry the drop leaves behind is never in the range
+of a test in the new domain, because its first byte says the other domain. A foreign key's domain
+can't change: it has to be the domain of the key it names.
+
 An attribute that `ALTER TABLE` adds, as in @ch-tables, can be `INDEXED` from the start. Its catalog
 batch marks it `indexing`, and the entries are built as `CREATE INDEX` builds them. Every row there is
 gets the default, so at first every entry has the same value:
@@ -432,8 +440,8 @@ That's a secondary index: one more table, paid for on every write.
 
 // chapter-status:begin
 // stage: research-done
-// revision: 13
-// body: ac5ab5da2cf5
+// revision: 14
+// body: 92bb376de589
 // activity: 2026-11-22 | r5 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r5 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r5 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

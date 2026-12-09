@@ -1,5 +1,5 @@
 [versions]
-kotlin = "2.4.10"
+kotlin = "2.5.0"
 junit = "5.14.4"
 jqwik = "1.10.2"
 serialization = "1.11.0"

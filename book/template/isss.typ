@@ -619,7 +619,7 @@
   #v(4pt)
   #grid(columns: (1fr, auto),
     kicker(if credit != none { credit } else { author }, fill: pv(c.paper, c.ink), size: ts.sm),
-    kicker("Technology before enshittification.", fill: c.steel-500, size: ts.sm))
+    kicker("Substantive texts on technology", fill: c.steel-500, size: ts.sm))
 ]
 
 // ─── Main template ─────────────────────────────────────────────────────────

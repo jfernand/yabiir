@@ -443,6 +443,9 @@ pub enum Error {
     /// an index, say, that its writes now have to keep. The statement is
     /// planned again.
     CatalogChanged(String),
+    /// An insert into a table an `ALTER TABLE` has marked, still marked
+    /// after every attempt.
+    BeingAltered(String),
     /// `CREATE INDEX` on the key, which the keydir indexes already.
     KeyIndexed(String),
     /// `CREATE INDEX` on an attribute that has one.
@@ -566,6 +569,11 @@ impl fmt::Display for Error {
                 Literal(key.as_bytes())
             ),
             Error::CatalogChanged(t) => write!(f, "table {t} changed while the statement ran"),
+            Error::BeingAltered(t) => write!(
+                f,
+                "table {t} is being altered; if an ALTER TABLE of it stopped partway, \
+                 ALTER TABLE {t} again takes the mark off"
+            ),
             Error::KeyIndexed(t) => write!(f, "the key of {t} is indexed by the keydir already"),
             Error::IndexExists(a) => write!(f, "{a} has an index already"),
             Error::NoIndex(a) => write!(f, "{a} has no index"),

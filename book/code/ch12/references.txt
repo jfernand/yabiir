@@ -200,6 +200,18 @@ altered wanted
 $ sql DIR "DELETE FROM makers WHERE key = 'commodore'"
 error: 'commodore' in makers is still referenced by wanted.made_by
 
+$ sql DIR "CREATE TABLE orders (year INTEGER)"
+created table orders (id 6)
+
+$ sql DIR "ALTER TABLE orders ADD made_by TEXT DEFAULT 'none' REFERENCES makers"
+altered orders
+
+$ sql DIR "INSERT INTO orders (key, year) VALUES ('o-1', 1982)"
+error: orders.made_by references makers, which has no key 'none'
+
+$ sql DIR "INSERT INTO orders VALUES ('o-2', 1982, 'apple')"
+inserted 1 row
+
 $ reference-race DIR
 hold     rounds  insert   delete   both  dangling
 exists     1000       30      910     60        60

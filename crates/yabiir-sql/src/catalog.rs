@@ -551,6 +551,8 @@ struct Attributes {
     defaults: Vec<(String, Datum)>,
     /// What only the catalog's text has, for an altered table.
     history: Option<Recorded>,
+    /// Whether the catalog's text ends `ALTERING`: see [`Table::altering`].
+    altering: bool,
 }
 
 /// The layouts of an altered table, as its catalog text records them: each
@@ -650,6 +652,10 @@ fn attributes_in(p: &mut Parser, catalog: bool) -> Result<Attributes, ParseError
             } else {
                 None
             };
+            let altering = catalog && p.is_word("ALTERING");
+            if altering {
+                p.advance();
+            }
             return Ok(Attributes {
                 attributes: out,
                 references,
@@ -657,6 +663,7 @@ fn attributes_in(p: &mut Parser, catalog: bool) -> Result<Attributes, ParseError
                 indexed,
                 defaults,
                 history,
+                altering,
             });
         }
         p.advance();
@@ -1092,6 +1099,10 @@ pub struct Table {
     /// The attributes whose index `CREATE INDEX` is building: writes keep
     /// it, and the planner doesn't use it yet.
     pub building: Vec<usize>,
+    /// Whether an `ALTER TABLE … ADD … REFERENCES` has found the table
+    /// empty and is between its two batches: inserts wait until it's done,
+    /// so the table stays empty and no row takes the new default.
+    pub altering: bool,
     /// The version of the table's row in the catalog when it was read.
     pub version: u64,
 }
@@ -1213,6 +1224,7 @@ fn catalog_table() -> Table {
         cascade: Vec::new(),
         indexed: Vec::new(),
         building: Vec::new(),
+        altering: false,
         version: 0,
     }
 }
@@ -1283,6 +1295,9 @@ fn describe_table(table: &Table) -> String {
             text.push_str(&format!(" was {n} ({})", fields.join(", ")));
         }
     }
+    if table.altering {
+        text.push_str(" altering");
+    }
     text
 }
 
@@ -1298,6 +1313,7 @@ fn domain_name(domain: Domain) -> &'static str {
 /// they're in now an earlier one, which they're still read through.
 fn altered(table: &Table, change: &Alteration) -> Result<(Table, Option<i64>), Error> {
     let mut out = table.clone();
+    out.altering = false;
     let mut columns = table
         .schema
         .columns
@@ -1482,7 +1498,9 @@ fn altered(table: &Table, change: &Alteration) -> Result<(Table, Option<i64>), E
                 return Err(Error::ForeignKeyType(format!("{}.{name}", table.name)));
             }
             if columns[i].1 == *domain {
-                return Ok((table.clone(), None));
+                let mut same = table.clone();
+                same.altering = false;
+                return Ok((same, None));
             }
             columns[i].1 = *domain;
             let id = h.ids[i - 1];
@@ -1600,6 +1618,7 @@ fn table_from_row(name: String, id: i64, text: &str, version: u64) -> Result<Tab
         cascade,
         indexed,
         history,
+        altering,
         ..
     } = attributes_in(&mut p, true)?;
     end(&p)?;
@@ -1656,6 +1675,7 @@ fn table_from_row(name: String, id: i64, text: &str, version: u64) -> Result<Tab
         cascade,
         indexed: complete,
         building,
+        altering,
         version,
     })
 }
@@ -1974,6 +1994,7 @@ impl<'a> Database<'a> {
                 cascade: cascade.clone(),
                 indexed: indexed.clone(),
                 building: Vec::new(),
+                altering: false,
                 version: 0,
             };
             let mut batch = vec![
@@ -2240,33 +2261,21 @@ impl<'a> Database<'a> {
         Ok(count)
     }
 
-    /// Alter a table. The catalog row changes in one batch, with a check of
-    /// the version read: from then on every write is in the new layout,
-    /// and a write planned before fails its check of the catalog row. The
-    /// rows stay as they are, each read through the layout it was written
-    /// in, unless `rewrite`: then each row in an earlier layout is written
-    /// again, a page at a time, each row with a check of the version it was
-    /// read at, and last the catalog forgets the layouts no row is in. A
-    /// change of domain first reads every row, to check its value converts,
-    /// and the catalog's batch checks each of those rows too. Dropping an
-    /// attribute takes its index entries, as `DROP INDEX` does.
-    pub fn alter_table(
+    /// The catalog's part of `alter_table`: the table's row, changed, in
+    /// one batch, retried while that row changes under it. Sets `marked`
+    /// if it marked the table [`Table::altering`] on the way.
+    fn alter_catalog(
         &self,
         name: &str,
         change: &Alteration,
-        rewrite: bool,
-    ) -> Result<Option<usize>, Error> {
-        if let Alteration::RenameTable(to) = change {
-            self.rename_table(name, to)?;
-            return Ok(None);
-        }
-        let key = self.catalog_key(&name.to_ascii_lowercase());
-        let mut done = None;
+        key: &[u8],
+        marked: &mut bool,
+    ) -> Result<(Table, Option<i64>), Error> {
         for attempt in 0..WRITE_ATTEMPTS {
             let table = self.writable(name)?;
             let (altered, gone) = altered(&table, change)?;
             let mut batch = vec![Op::Check {
-                key: key.clone(),
+                key: key.to_vec(),
                 cond: Cond::Version(table.version),
             }];
             if let Alteration::Type { name, domain } = change {
@@ -2328,22 +2337,52 @@ impl<'a> Database<'a> {
                     });
                     other
                 };
-                named = Some((
-                    batch.len(),
-                    Error::UnknownReference {
-                        attribute: attribute.clone(),
-                        table: target
-                            .name
-                            .clone(),
-                        key: default.clone(),
-                    },
-                ));
-                batch.push(Op::Check {
-                    key: self
-                        .extent(&target)
-                        .key(default),
-                    cond: Cond::Exists,
-                });
+                // An empty table: no row takes the default, so it needn't
+                // name a row yet. But a row inserted before this batch
+                // would, so the catalog first marks the table, and inserts
+                // wait while it's marked. The next attempt reads the rows
+                // again, and the batch checks the marked version.
+                let empty = self
+                    .stored_keys(table.id)?
+                    .is_empty();
+                if empty && !table.altering {
+                    let mut mark = table.clone();
+                    mark.altering = true;
+                    match self
+                        .store
+                        .write_batch(vec![
+                            Op::Check {
+                                key: key.to_vec(),
+                                cond: Cond::Version(table.version),
+                            },
+                            self.catalog_row(&mark)?,
+                        ])
+                        .wait()
+                    {
+                        Ok(_) => *marked = true,
+                        Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                        Err(e) => return Err(e.into()),
+                    }
+                    continue;
+                }
+                if !empty {
+                    named = Some((
+                        batch.len(),
+                        Error::UnknownReference {
+                            attribute: attribute.clone(),
+                            table: target
+                                .name
+                                .clone(),
+                            key: default.clone(),
+                        },
+                    ));
+                    batch.push(Op::Check {
+                        key: self
+                            .extent(&target)
+                            .key(default),
+                        cond: Cond::Exists,
+                    });
+                }
             }
             batch.push(self.catalog_row(&altered)?);
             match self
@@ -2351,10 +2390,7 @@ impl<'a> Database<'a> {
                 .write_batch(batch)
                 .wait()
             {
-                Ok(_) => {
-                    done = Some((altered, gone));
-                    break;
-                }
+                Ok(_) => return Ok((altered, gone)),
                 Err(yabiir::Error::ConditionFailed { index }) => {
                     if let Some((at, missing)) = named
                         && index == at
@@ -2366,9 +2402,65 @@ impl<'a> Database<'a> {
                 Err(e) => return Err(e.into()),
             }
         }
-        let Some((table, gone)) = done else {
-            return Err(Error::TooManyConflicts(WRITE_ATTEMPTS));
-        };
+        Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+    }
+
+    /// Take the mark of an `ALTER TABLE` that stopped off `name`.
+    fn unmark(&self, name: &str, key: &[u8]) -> Result<(), Error> {
+        for attempt in 0..WRITE_ATTEMPTS {
+            let mut table = self.writable(name)?;
+            if !table.altering {
+                return Ok(());
+            }
+            table.altering = false;
+            match self
+                .store
+                .write_batch(vec![
+                    Op::Check {
+                        key: key.to_vec(),
+                        cond: Cond::Version(table.version),
+                    },
+                    self.catalog_row(&table)?,
+                ])
+                .wait()
+            {
+                Ok(_) => return Ok(()),
+                Err(yabiir::Error::ConditionFailed { .. }) => back_off(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+    }
+
+    /// Alter a table. The catalog row changes in one batch, with a check of
+    /// the version read: from then on every write is in the new layout,
+    /// and a write planned before fails its check of the catalog row. The
+    /// rows stay as they are, each read through the layout it was written
+    /// in, unless `rewrite`: then each row in an earlier layout is written
+    /// again, a page at a time, each row with a check of the version it was
+    /// read at, and last the catalog forgets the layouts no row is in. A
+    /// change of domain first reads every row, to check its value converts,
+    /// and the catalog's batch checks each of those rows too. Dropping an
+    /// attribute takes its index entries, as `DROP INDEX` does.
+    pub fn alter_table(
+        &self,
+        name: &str,
+        change: &Alteration,
+        rewrite: bool,
+    ) -> Result<Option<usize>, Error> {
+        if let Alteration::RenameTable(to) = change {
+            self.rename_table(name, to)?;
+            return Ok(None);
+        }
+        let key = self.catalog_key(&name.to_ascii_lowercase());
+        let mut marked = false;
+        let done = self.alter_catalog(name, change, &key, &mut marked);
+        if done.is_err() && marked {
+            // Inserts wait while the table is marked: take the mark off.
+            // If that fails too, any `ALTER TABLE` of it takes it off.
+            let _ = self.unmark(name, &key);
+        }
+        let (table, gone) = done?;
         if let Some(id) = gone {
             // The entries of the attribute that went, if it had any.
             self.delete_entries(&key, &table, id)?;
@@ -2527,6 +2619,7 @@ impl<'a> Database<'a> {
                 }
             };
             let mut renamed = table.clone();
+            renamed.altering = false;
             renamed
                 .name
                 .clone_from(&to);
@@ -2865,6 +2958,16 @@ impl<'a> Database<'a> {
             return Err(Error::ReadOnlyTable(CATALOG.into()));
         }
         self.table(name)
+    }
+
+    /// A table to insert into: not one an `ALTER TABLE` has marked, which
+    /// `run` waits for.
+    fn inserting(&self, name: &str) -> Result<Table, Error> {
+        let table = self.writable(name)?;
+        if table.altering {
+            return Err(Error::BeingAltered(table.name));
+        }
+        Ok(table)
     }
 
     fn extent(&self, table: &Table) -> Extent<'_> {
@@ -3263,6 +3366,7 @@ impl<'a> Database<'a> {
                 cascade: Vec::new(),
                 indexed: Vec::new(),
                 building: Vec::new(),
+                altering: false,
                 version: 0,
             },
             alias: None,
@@ -4805,7 +4909,7 @@ impl<'a> Database<'a> {
     /// the set operators. With a list of attributes, the answer's are put
     /// in the table's order first.
     pub fn plan_insert(&self, insert: &InsertSelect) -> Result<(Table, QueryPlan), Error> {
-        let table = self.writable(&insert.table)?;
+        let table = self.inserting(&insert.table)?;
         let (mut plan, mut found) = self.plan_with_attributes(&insert.query)?;
         let expected = &table
             .schema
@@ -5019,13 +5123,18 @@ impl<'a> Database<'a> {
     /// Run one statement. A write that finds its table changed in the
     /// catalog since it was planned is planned again.
     pub fn run(&self, statement: &Statement) -> Result<Outcome, Error> {
+        let mut marked = None;
         for attempt in 0..WRITE_ATTEMPTS {
             match self.run_once(statement) {
                 Err(Error::CatalogChanged(_)) => back_off(attempt),
+                Err(Error::BeingAltered(table)) => {
+                    marked = Some(table);
+                    back_off(attempt);
+                }
                 done => return done,
             }
         }
-        Err(Error::TooManyConflicts(WRITE_ATTEMPTS))
+        Err(marked.map_or(Error::TooManyConflicts(WRITE_ATTEMPTS), Error::BeingAltered))
     }
 
     fn run_once(&self, statement: &Statement) -> Result<Outcome, Error> {
@@ -5060,7 +5169,7 @@ impl<'a> Database<'a> {
             Statement::Create(c) => Outcome::Created(self.create(c)?),
             Statement::Query(q) => Outcome::Rows(self.execute(&self.plan(q)?)?),
             Statement::Insert(i) => {
-                let table = self.writable(&i.table)?;
+                let table = self.inserting(&i.table)?;
                 let guard = self.guard(&table)?;
                 table::insert_in(&i.values, &table.schema, self.extent(&table), &guard)?;
                 Outcome::Inserted(1)
@@ -5070,7 +5179,7 @@ impl<'a> Database<'a> {
                 attributes,
                 values,
             } => {
-                let table = self.writable(table)?;
+                let table = self.inserting(table)?;
                 let row = in_table_order(&table, attributes, values)?;
                 let guard = self.guard(&table)?;
                 table::insert_in(&row, &table.schema, self.extent(&table), &guard)?;
@@ -9419,6 +9528,98 @@ mod tests {
                 ),
                 ["computers|maker text references companies, year integer"]
             );
+        }
+    }
+
+    #[test]
+    fn an_empty_table_can_add_a_foreign_key_whose_default_names_no_row() {
+        for order in ORDERS {
+            let dir = TempDir::new();
+            let store = open(&dir, order);
+            let db = Database::open(&store).unwrap();
+            run(&db, "CREATE TABLE makers (since INTEGER)").unwrap();
+            run(&db, "INSERT INTO makers VALUES ('apple', 1976)").unwrap();
+            run(&db, "CREATE TABLE consoles (since INTEGER)").unwrap();
+            // No row takes the default, so it needn't name a maker.
+            run(
+                &db,
+                "ALTER TABLE consoles ADD maker TEXT DEFAULT 'none' REFERENCES makers",
+            )
+            .unwrap();
+            let catalog = rows(&db, "SELECT attributes FROM tables WHERE key = 'consoles'");
+            assert!(
+                catalog[0].contains("maker text id 2 default 'none' references makers")
+                    && !catalog[0].contains("altering"),
+                "{catalog:?}"
+            );
+            // A row that would take it is refused, as any row naming no maker.
+            assert!(matches!(
+                run(&db, "INSERT INTO consoles (key, since) VALUES ('vcs', 1977)"),
+                Err(Error::UnknownReference { key, .. }) if key == "none"
+            ));
+            run(&db, "INSERT INTO consoles VALUES ('pippin', 1996, 'apple')").unwrap();
+            assert_eq!(
+                rows(&db, "SELECT key, maker FROM consoles"),
+                ["pippin|apple"]
+            );
+            // A table with rows still needs a default that names a row.
+            assert!(matches!(
+                run(&db, "ALTER TABLE consoles ADD seller TEXT DEFAULT 'none' REFERENCES makers"),
+                Err(Error::UnknownReference { key, .. }) if key == "none"
+            ));
+            // A mark an ALTER left: inserts wait, then fail; any ALTER of
+            // the table takes it off.
+            let mut marked = db
+                .table("consoles")
+                .unwrap();
+            marked.altering = true;
+            store
+                .write_batch(vec![
+                    db.catalog_row(&marked)
+                        .unwrap(),
+                ])
+                .wait()
+                .unwrap();
+            assert!(matches!(
+                run(&db, "INSERT INTO consoles VALUES ('jaguar', 1993, 'apple')"),
+                Err(Error::BeingAltered(t)) if t == "consoles"
+            ));
+            run(&db, "ALTER TABLE consoles ALTER since TYPE INTEGER").unwrap();
+            run(&db, "INSERT INTO consoles VALUES ('jaguar', 1993, 'apple')").unwrap();
+            // An insert racing the ALTER: either it goes in first, and the
+            // ALTER finds a row and refuses the default, or it comes after
+            // and takes the default, and is refused. Never both in.
+            for round in 0..20 {
+                let table = format!("race{round}");
+                run(&db, &format!("CREATE TABLE {table} (since INTEGER)")).unwrap();
+                let (inserted, altered) = std::thread::scope(|s| {
+                    let inserter = s.spawn(|| {
+                        run(
+                            &db,
+                            &format!("INSERT INTO {table} (key, since) VALUES ('r', 1980)"),
+                        )
+                    });
+                    let altered = run(
+                        &db,
+                        &format!(
+                            "ALTER TABLE {table} ADD maker TEXT DEFAULT 'none' REFERENCES makers"
+                        ),
+                    );
+                    (
+                        inserter
+                            .join()
+                            .unwrap(),
+                        altered,
+                    )
+                });
+                assert!(
+                    inserted.is_err() || altered.is_err(),
+                    "{inserted:?} {altered:?}"
+                );
+                if altered.is_ok() {
+                    assert!(rows(&db, &format!("SELECT key FROM {table}")).is_empty());
+                }
+            }
         }
     }
 

@@ -327,7 +327,33 @@ ALTER TABLE wanted ADD made_by TEXT DEFAULT 'commodore' REFERENCES makers
 altered wanted
 
 DELETE FROM makers WHERE key = 'commodore'
-error: 'commodore' in makers is still referenced by computers.maker
+error: 'commodore' in makers is still referenced by wanted.made_by
+```]
+
+An empty table has no row to give the default, so its default needn't name a row yet. A row that
+takes it later is refused like any row that names a missing key. But the table has to stay empty
+until the batch, and an insert doesn't change the catalog row the batch checks, so a version check
+can't see one that slipped in. So the `ALTER` takes the steps `CREATE INDEX` takes in
+@ch-secondary:
+
++ The catalog marks the table `altering`. An insert planned before fails its check of the catalog
+  row, and an insert planned after sees the mark and waits.
++ The rows are counted again. With none, the batch leaves out the check of the default.
++ The batch checks that the catalog row is still the marked one, adds the attribute, and takes the
+  mark off. An `ALTER` that fails after marking the table takes the mark off too.
+
+#output(title: "$ sql DIR \"…\"", size: 6.2pt)[```
+CREATE TABLE orders (year INTEGER)
+created table orders (id 6)
+
+ALTER TABLE orders ADD made_by TEXT DEFAULT 'none' REFERENCES makers
+altered orders
+
+INSERT INTO orders (key, year) VALUES ('o-1', 1982)
+error: orders.made_by references makers, which has no key 'none'
+
+INSERT INTO orders VALUES ('o-2', 1982, 'apple')
+inserted 1 row
 ```]
 
 A cascade is easy to declare and hard to see. The statement names one row, and the answer says how

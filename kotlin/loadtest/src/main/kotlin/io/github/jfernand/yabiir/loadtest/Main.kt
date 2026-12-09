@@ -198,7 +198,7 @@ private fun sleepOrStop(durNs: Long, stop: AtomicBoolean): Boolean {
 /** What the worker, merge and reporting threads share during a run. */
 private class Run(val db: Engine, recording: Boolean) {
     private val samples = Samples(1 shl 16)
-    private val lock = Object()
+    private val lock = Any()
     val stop = AtomicBoolean(false)
     val recording = AtomicBoolean(recording)
     val start = System.nanoTime()

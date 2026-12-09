@@ -20,7 +20,7 @@ dependencies {
 val repoRoot = rootDir.parentFile
 
 /** Build `yabiir-diffd` in release mode; skipped when YABIIR_DIFFD names a binary already. */
-val buildDiffd by tasks.registering(Exec::class) {
+val buildDiffd = tasks.register<Exec>("buildDiffd") {
     onlyIf { System.getenv("YABIIR_DIFFD") == null }
     workingDir = repoRoot
     commandLine("cargo", "build", "--quiet", "--release", "-p", "yabiir-difftest")

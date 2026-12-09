@@ -29,7 +29,7 @@ internal class DirLock private constructor(
 ) : AutoCloseable {
     override fun close() {
         try {
-            runCatching { lock.release() }
+            val _ = runCatching { lock.release() }
             channel.close()
         } finally {
             lockedHere.remove(dir)

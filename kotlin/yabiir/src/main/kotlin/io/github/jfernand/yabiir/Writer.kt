@@ -163,7 +163,7 @@ private class Worker(
             }
         } finally {
             // Every write so far was handed to the OS when its group ended.
-            active?.let { runCatching { it.close() } }
+            active?.let { val _ = runCatching { it.close() } }
             active = null
             // Anything still queued (only after a crash of this thread) fails.
             val left = ArrayList<Command>(postponed).also { queue.drainTo(it) }
@@ -244,7 +244,9 @@ private class Worker(
             return
         }
         publish(written)
-        if (isActiveFull()) runCatching { retireActive() }
+        if (isActiveFull()) {
+            val _ = runCatching { retireActive() }
+        }
     }
 
     private fun append(ops: List<OpRef>, timestamp: Int): RecordAt {
@@ -340,12 +342,12 @@ private class Worker(
             hasUnreportedSyncFailure = true
             throw e
         } finally {
-            runCatching { file.close() }
+            val _ = runCatching { file.close() }
         }
     }
 
     private fun dropActive() {
-        active?.let { runCatching { it.close() } }
+        active?.let { val _ = runCatching { it.close() } }
         active = null
     }
 }

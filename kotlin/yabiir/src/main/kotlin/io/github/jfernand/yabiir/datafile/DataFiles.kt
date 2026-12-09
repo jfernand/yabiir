@@ -181,7 +181,7 @@ public class DataFileSet(public val dir: Path) : AutoCloseable {
     public fun syncDir(): Unit = syncDir(dir)
 
     override fun close() {
-        readers.values.forEach { runCatching { it.close() } }
+        readers.values.forEach { val _ = runCatching { it.close() } }
         readers.clear()
     }
 

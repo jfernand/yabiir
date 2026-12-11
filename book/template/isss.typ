@@ -49,17 +49,18 @@
   brand:     rgb("#2E5C8A"),   // fills, big numerals, the data-plate cell
   brand-txt: rgb("#1F3F5F"),   // links and accent text on paper
   brand-pale: rgb("#8FB0CC"),  // fills only: table heads, pale states in diagrams
+  brand-200: rgb("#ACC4D9"),   // the step between pale and light, for three-step figures
   brand-100: rgb("#C9D8E6"),   // light state fill in diagrams
   yellow:    rgb("#F5B800"),   // only the Warning tab and the bolt mark
 )
 // The chapters' figures still name the amber and info-blue tokens. v2 points them at the
 // blues, so the figures follow without editing a chapter: amber-400 (bars, active states)
-// becomes the pale blue, amber-200 the lightest one, and the retired info blue the enamel
+// becomes the pale blue, amber-200 the step below it, amber-100 the lightest one, and the retired info blue the enamel
 // blue, so a figure that sets amber-400, steel-500 and blue-light side by side keeps three
 // distinct shades.
 #let _c-ebook = _c-ebook + (
   amber-600: _c-ebook.brand, amber-500: _c-ebook.brand, amber-400: _c-ebook.brand-pale,
-  amber-300: _c-ebook.brand-pale, amber-200: _c-ebook.brand-100, amber-100: _c-ebook.brand-100,
+  amber-300: _c-ebook.brand-pale, amber-200: _c-ebook.brand-200, amber-100: _c-ebook.brand-100,
   amber-txt: _c-ebook.brand-txt, blue: _c-ebook.brand-txt, blue-light: _c-ebook.brand,
 )
 // Print: neutrals are black ink only (luma), so text and rules print from the black plate,
@@ -71,7 +72,7 @@
   paper-dk2: luma(150), white: luma(255),
   // Lulu's Standard Color prints tints under 20% unevenly. The lightest blue is about 21%
   // ink on screen; print takes a step darker.
-  brand-100: rgb("#C4D4E4"), amber-200: rgb("#C4D4E4"), amber-100: rgb("#C4D4E4"),
+  brand-100: rgb("#C4D4E4"), amber-100: rgb("#C4D4E4"),
 ) } else { _c-ebook }
 
 // TGL 0-1451 Engschrift (Peter Wiegel's DIN 1451 Engschrift) has a single weight: hierarchy
@@ -185,18 +186,13 @@
 #let note(body, title: none, breakable: false) = _callout("Note", body, title: title, breakable: breakable)
 #let warn(body, title: none)    = _callout("Warning", body, title: title, frame: 1.5pt + c.ink, tab-fill: c.yellow, tab-txt: c.ink)
 #let deep(body, title: none)    = _callout("Under the hood", body, title: title)
-// Book-specific, no v2 design: a callout like the others, labelled with the release.
-#let changed(v, body, title: none) = _callout("Changed in yabiir " + str(v), body, title: title)
 
 // Editorial marker: highlights a passage flagged for revision (remove before publishing)
 #let flagged(body) = highlight(fill: rgb("#F6B9A8"), extent: 1pt, text(fill: c.ink, body))
 
-// Draft status under a chapter opener: what state the chapter is in
-#let status(body) = block(width: 100%, above: 0pt, below: 1.6em, breakable: false,
-  stroke: (y: 0.5pt + c.paper-dk2), inset: (y: 6pt),
-  grid(columns: (auto, 1fr), column-gutter: 10pt, align: (left + horizon, left + horizon),
-    label-tab("Draft", fill: c.brand),
-    text(size: ts.sm + 1pt, fill: c.steel-600, body)))
+// Draft status under a chapter opener: what state the chapter is in. A red frame and tab,
+// so it can't be mistaken for a Warning.
+#let status(body) = _callout("Draft", text(fill: c.steel-600, body), frame: 1pt + c.red, tab-fill: c.red, tab-txt: c.paper)
 
 // Still to write (end of an incipient chapter). Remove as the chapter fills in.
 #let todo(..items) = block(width: 100%, above: 1.6em, below: 1.2em, breakable: false,
@@ -444,20 +440,6 @@
 #let review-mode = "file" in sys.inputs
 #let review-placeholder(target) = text(fill: c.amber-txt, weight: 600, "→" + str(target))
 
-// Short cross-reference marker from a chapter to a walkthrough: → S.1
-#let _srcref(target) = link(target, context {
-  let h = query(target).first()
-  box(text(font: font-mono, top-edge: 0.698em, size: 0.8em, weight: 600, fill: c.amber-txt,
-    "→ " + numbering(h.numbering, ..counter(heading).at(h.location()))))
-})
-#let srcref(target) = if review-mode { context if query(target).len() == 0 { review-placeholder(target) } else { _srcref(target) } } else { _srcref(target) }
-
-// The sections a walkthrough serves, under its opener
-#let serves(..targets) = block(above: 0pt, below: 1.4em,
-  grid(columns: (auto, 1fr), column-gutter: 8pt, align: horizon,
-    kicker("Serves", size: ts.xs + 0.6pt, fill: c.steel-500),
-    text(size: ts.sm + 0.5pt, targets.pos().map(t => ref(t)).join([ · ]))))
-
 // Callout badge used in source listings and their notes
 #let _badge(n) = box(fill: c.amber-400, inset: (x: 2.6pt, y: 0pt), outset: (y: 1.2pt), radius: 1.5pt,
   text(font: font-mono, top-edge: 0.698em, size: 6.2pt, weight: 700, fill: c.ink, str(n)))
@@ -536,19 +518,6 @@
 #let repo-url = "https://github.com/jfernand/yabiir"
 // A linked path inside the repository, e.g. #repo("code/ch02/Lazy.java")
 #let repo(path) = link(repo-url + "/tree/master/" + path, raw(path))
-
-// ─── Landmark: a linked place of interest (Appendix "Places of Interest") ──
-//   #landmark("Name", "https://…")[Why it's worth a visit.]
-#let landmark(name, url, body) = block(above: 0.9em, below: 0.9em, breakable: false,
-  stroke: (left: 1.5pt + c.paper-dk2), inset: (left: 9pt, y: 1pt))[
-  #text(weight: 700, name)
-  #h(6pt)
-  #box(link(url, text(font: font-mono, top-edge: 0.698em, size: ts.xs + 1pt, fill: c.amber-txt,
-    url.trim("https://", at: start).trim("/", at: end))))
-  #v(-4pt)
-  #set par(justify: false)
-  #text(size: ts.sm + 1.5pt, fill: c.steel-700, body)
-]
 
 // ─── Cross-references, including to chapters not yet written ──────────────
 // Planned chapters and parts, by label. A reference to one prints the planned name
@@ -893,21 +862,3 @@
   cetz.canvas(..args)
 }
 #let draw = cetz.draw
-
-// A labelled memory "cell" row: cells = ((label, width, fill), ...)
-#let memrow(cells, height: 0.8, origin: (0, 0), label-size: 6.5pt) = {
-  import cetz.draw: *
-  let x = origin.at(0)
-  let y = origin.at(1)
-  for (lbl, w, f) in cells {
-    rect((x, y), (x + w, y + height), fill: f, stroke: 0.6pt + c.ink)
-    content((x + w / 2, y + height / 2),
-      text(font: font-mono, top-edge: 0.698em, size: label-size, fill: if f == c.ink or f == c.steel-700 { c.paper } else { c.ink }, lbl))
-    x += w
-  }
-}
-
-// One recorded line of a probe, as each group of releases prints it.
-#let recorded(title, ..rows) = output(title: title, size: 6.6pt,
-  grid(columns: (auto, 1fr), row-gutter: 5pt, column-gutter: 10pt,
-    ..rows.pos().map(((r, s)) => (text(weight: 600, fill: c.amber-txt, r), s)).flatten()))

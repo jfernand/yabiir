@@ -11,23 +11,23 @@
 <!-- root -->
 <g id="node1" class="node">
 <title>root</title>
-<polygon fill="#c4d4e4" stroke="transparent" points="106,-54.5 106,-77.5 125,-77.5 125,-54.5 106,-54.5"/>
+<polygon fill="#acc4d9" stroke="transparent" points="106,-54.5 106,-77.5 125,-77.5 125,-54.5 106,-54.5"/>
 <polygon fill="none" stroke="#3a3a3a" points="106,-54.5 106,-77.5 125,-77.5 125,-54.5 106,-54.5"/>
 <text text-anchor="start" x="112" y="-63.5" font-family="JetBrains Mono" font-size="10.00" fill="#1a1a1a"> </text>
-<polygon fill="#c4d4e4" stroke="transparent" points="125,-54.5 125,-77.5 156,-77.5 156,-54.5 125,-54.5"/>
+<polygon fill="#acc4d9" stroke="transparent" points="125,-54.5 125,-77.5 156,-77.5 156,-54.5 125,-54.5"/>
 <polygon fill="none" stroke="#3a3a3a" points="125,-54.5 125,-77.5 156,-77.5 156,-54.5 125,-54.5"/>
 <text text-anchor="start" x="131" y="-64.5" font-family="JetBrains Mono" font-weight="bold" font-size="10.00" fill="#1a1a1a">c64</text>
-<polygon fill="#c4d4e4" stroke="transparent" points="156,-54.5 156,-77.5 175,-77.5 175,-54.5 156,-54.5"/>
+<polygon fill="#acc4d9" stroke="transparent" points="156,-54.5 156,-77.5 175,-77.5 175,-54.5 156,-54.5"/>
 <polygon fill="none" stroke="#3a3a3a" points="156,-54.5 156,-77.5 175,-77.5 175,-54.5 156,-54.5"/>
 <text text-anchor="start" x="162" y="-63.5" font-family="JetBrains Mono" font-size="10.00" fill="#1a1a1a"> </text>
 </g>
 <!-- left -->
 <g id="node2" class="node">
 <title>left</title>
-<polygon fill="#fafaf8" stroke="transparent" points="0,0.5 0,-22.5 61,-22.5 61,0.5 0,0.5"/>
+<polygon fill="#ffffff" stroke="transparent" points="0,0.5 0,-22.5 61,-22.5 61,0.5 0,0.5"/>
 <polygon fill="none" stroke="#3a3a3a" points="0,0.5 0,-22.5 61,-22.5 61,0.5 0,0.5"/>
 <text text-anchor="start" x="6" y="-8.5" font-family="JetBrains Mono" font-size="10.00" fill="#1a1a1a">apple&#45;ii</text>
-<polygon fill="#fafaf8" stroke="transparent" points="61,0.5 61,-22.5 128,-22.5 128,0.5 61,0.5"/>
+<polygon fill="#ffffff" stroke="transparent" points="61,0.5 61,-22.5 128,-22.5 128,0.5 61,0.5"/>
 <polygon fill="none" stroke="#3a3a3a" points="61,0.5 61,-22.5 128,-22.5 128,0.5 61,0.5"/>
 <text text-anchor="start" x="67" y="-8.5" font-family="JetBrains Mono" font-size="10.00" fill="#1a1a1a">bbc&#45;micro</text>
 </g>
@@ -40,10 +40,10 @@
 <!-- right -->
 <g id="node3" class="node">
 <title>right</title>
-<polygon fill="#c4d4e4" stroke="transparent" points="153,0.5 153,-22.5 202,-22.5 202,0.5 153,0.5"/>
+<polygon fill="#acc4d9" stroke="transparent" points="153,0.5 153,-22.5 202,-22.5 202,0.5 153,0.5"/>
 <polygon fill="none" stroke="#3a3a3a" points="153,0.5 153,-22.5 202,-22.5 202,0.5 153,0.5"/>
 <text text-anchor="start" x="159" y="-8.5" font-family="JetBrains Mono" font-size="10.00" fill="#1a1a1a">ibm&#45;pc</text>
-<polygon fill="#c4d4e4" stroke="transparent" points="202,0.5 202,-22.5 281,-22.5 281,0.5 202,0.5"/>
+<polygon fill="#acc4d9" stroke="transparent" points="202,0.5 202,-22.5 281,-22.5 281,0.5 202,0.5"/>
 <polygon fill="none" stroke="#3a3a3a" points="202,0.5 202,-22.5 281,-22.5 281,0.5 202,0.5"/>
 <text text-anchor="start" x="208" y="-9.5" font-family="JetBrains Mono" font-weight="bold" font-size="10.00" fill="#1a1a1a">zx&#45;spectrum</text>
 </g>

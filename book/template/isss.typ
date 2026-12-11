@@ -3,7 +3,10 @@
 //  Copied from the JVM internals book (java-internals/template/isss.typ) and adapted
 //  for the databases book: JDK badges and HotSpot listings replaced by yabiir ones.
 //  Ported from hugo-theme-isss/assets/css/tokens.css
-//  Industrial, utilitarian: condensed display type, safety-amber, steel greys.
+//  ISSS v2, "enamel blue" (2026-12-11), ported from publisher/templates/isss-v2/v1-to-v2.patch:
+//  blue replaces amber; framed boxes with label tabs replace coloured left rules; light,
+//  line-numbered code; data-plate chapter openers; TGL 0-1451 Engschrift + IBM Plex Sans +
+//  JetBrains Mono. The amber v1 edition is the commit tagged `isss-v1`.
 // ═══════════════════════════════════════════════════════════════════════════
 
 #import "@preview/cetz:0.4.2"
@@ -42,8 +45,22 @@
   red-light: rgb("#FF3311"),
   green:     rgb("#1A7A3C"),
   green-light: rgb("#22A850"),
-  blue:      rgb("#0A4A7A"),
-  blue-light: rgb("#1472C0"),
+  // The enamel blue that replaces amber as the brand.
+  brand:     rgb("#2E5C8A"),   // fills, big numerals, the data-plate cell
+  brand-txt: rgb("#1F3F5F"),   // links and accent text on paper
+  brand-pale: rgb("#8FB0CC"),  // fills only: table heads, pale states in diagrams
+  brand-100: rgb("#C9D8E6"),   // light state fill in diagrams
+  yellow:    rgb("#F5B800"),   // only the Warning tab and the bolt mark
+)
+// The chapters' figures still name the amber and info-blue tokens. v2 points them at the
+// blues, so the figures follow without editing a chapter: amber-400 (bars, active states)
+// becomes the pale blue, amber-200 the lightest one, and the retired info blue the enamel
+// blue, so a figure that sets amber-400, steel-500 and blue-light side by side keeps three
+// distinct shades.
+#let _c-ebook = _c-ebook + (
+  amber-600: _c-ebook.brand, amber-500: _c-ebook.brand, amber-400: _c-ebook.brand-pale,
+  amber-300: _c-ebook.brand-pale, amber-200: _c-ebook.brand-100, amber-100: _c-ebook.brand-100,
+  amber-txt: _c-ebook.brand-txt, blue: _c-ebook.brand-txt, blue-light: _c-ebook.brand,
 )
 // Print: neutrals are black ink only (luma), so text and rules print from the black plate,
 // and paper is the white sheet. Colours keep their hue. No fill is lighter than a 20% tint.
@@ -52,12 +69,15 @@
   steel-600: luma(74), steel-500: luma(102), steel-400: luma(136), steel-300: luma(170),
   steel-200: luma(185), steel-100: luma(204), paper: luma(255), paper-dk: luma(204),
   paper-dk2: luma(150), white: luma(255),
-  // Lulu's Standard Color prints tints under 20% unevenly: the lightest amber becomes a 30% tint.
-  amber-100: rgb("#FFEDB3"),
+  // Lulu's Standard Color prints tints under 20% unevenly. The lightest blue is about 21%
+  // ink on screen; print takes a step darker.
+  brand-100: rgb("#C4D4E4"), amber-200: rgb("#C4D4E4"), amber-100: rgb("#C4D4E4"),
 ) } else { _c-ebook }
 
-#let font-display = ("Barlow",)
-#let font-body    = ("Space Grotesk", "Hanken Grotesk")
+// TGL 0-1451 Engschrift (Peter Wiegel's DIN 1451 Engschrift) has a single weight: hierarchy
+// comes from size. It covers Latin-1 and Latin Extended-A, but not arrows or math symbols.
+#let font-display = ("TGL 0-1451 Engschrift",)
+#let font-body    = ("IBM Plex Sans",)
 // JetBrains Mono's cap height is taller than IBM Plex Mono's, which the
 // code was laid out with. Every monospace text sets top-edge: 0.698em, Plex
 // Mono's cap height, so code keeps the old line pitch and page count.
@@ -67,24 +87,37 @@
 #let ts = (xs: 6.4pt, sm: 8pt, base: 10pt, md: 12.5pt, lg: 15.6pt,
            xl: 19.5pt, x2: 24.4pt, x3: 30.5pt, x4: 47.7pt, x5: 74.5pt)
 
-// Display text helper: condensed, uppercase, tracked
-#let display(body, size: ts.md, weight: 700, fill: c.ink, tracking: 0.02em) = text(
-  font: font-display, stretch: 75%, weight: weight, size: size,
-  fill: fill, tracking: tracking, hyphenate: false, upper(body),
+// Display text helper: Engschrift in mixed case. `weight` is accepted and ignored: the face
+// has one weight. A glyph Engschrift lacks (Chapter 10's heading has a σ) comes from the body
+// face, not from Typst's serif fallback.
+#let display(body, size: ts.md, weight: none, fill: c.ink, tracking: 0em) = text(
+  font: font-display + font-body, size: size, fill: fill, tracking: tracking, hyphenate: false, body,
 )
 
-// Mono "kicker" / label helper
-#let kicker(body, fill: c.amber-txt, size: ts.sm) = text(
-  font: font-mono, top-edge: 0.698em, size: size, weight: 500, fill: fill,
-  tracking: 0.15em, upper(body),
+// Mono "kicker" / label helper: mixed case, no wide tracking
+#let kicker(body, fill: c.steel-600, size: ts.sm) = text(
+  font: font-mono, top-edge: 0.698em, size: size, weight: 500, fill: fill, body,
 )
+
+// A label tab: inverted ink box, paper-coloured caps in the display face
+#let tab-h = 11pt
+#let label-tab(label, fill: c.ink, txt: c.paper) = box(fill: fill, height: tab-h, inset: (x: 5pt),
+  align(horizon, text(font: font-display, size: ts.sm + 1.5pt, fill: txt, tracking: 0.06em, upper(label))))
+
+// The ISSS bolt, in yellow: one of only two places yellow survives
+#let bolt(height: 12pt) = {
+  let s = height / 48
+  box(width: 48 * s, height: height, polygon(fill: c.yellow,
+    ..((28, 2), (10, 26), (22, 26), (14, 46), (42, 20), (28, 20), (40, 2)).map(((x, y)) => (x * s, y * s))))
+}
 
 // ─── Inline components ─────────────────────────────────────────────────────
 
-// Version tag: #since("0.6")  →  [yabiir 0.6+]
+// Version tag: #since("0.6")  →  [yabiir 0.6+]. v2 has no design for it: a blue frame on
+// paper, blue text, like a callout's frame.
 #let since(v, suffix: "+") = box(baseline: 15%,
-  box(stroke: 0.75pt + c.amber-600, fill: pv(c.amber-100, none), inset: (x: 3pt, y: 1.5pt), outset: (y: 0.5pt),
-    text(font: font-mono, top-edge: 0.698em, size: 0.72em, weight: 600, fill: c.amber-txt)[yabiir #v#suffix]))
+  box(stroke: 0.6pt + c.brand, inset: (x: 3pt, y: 1.5pt), outset: (y: 0.5pt),
+    text(font: font-mono, top-edge: 0.698em, size: 0.72em, weight: 600, fill: c.brand-txt)[yabiir #v#suffix]))
 
 // ─── Spread-aware placement for code ──────────────────────────────────────
 // Code must never continue across a page turn. A block that fits where it is stays
@@ -112,6 +145,8 @@
 // Invisible page markers inside each code block, so a layout check can query them:
 //   typst query databases.typ "<code-start>" --field value
 #let _code-mark(kind) = context [#metadata(here().page()) #label(kind)]
+// Listings are numbered per chapter, like figures: "Listing 3.1"
+#let listing = counter("isss-listing")
 
 // The position is read from an anchor placed just before the context, not from the
 // context itself: a page break inside the context would otherwise move its own
@@ -133,22 +168,25 @@
 
 // ─── Block components ──────────────────────────────────────────────────────
 
-#let _callout(label, accent, bg, body, title: none, breakable: false) = block(
-  width: 100%, breakable: breakable, above: 1.2em, below: 1.2em,
-  stroke: (left: 3pt + accent), fill: pv(bg, none), inset: (left: 12pt, right: 10pt, y: 9pt),
+// A callout: a full frame on plain paper, with its label tab sitting on the top rule. The
+// label carries the meaning; there is no colour coding apart from Warning's yellow tab.
+// Callouts are in enamel blue (frame and tab), body text in ink. Warning keeps an ink
+// frame, heavier, and the yellow tab, so it is the one box that stands apart.
+#let _callout(label, body, title: none, breakable: false, frame: 0.75pt + c.brand, tab-fill: c.brand, tab-txt: c.paper) = block(
+  width: 100%, breakable: breakable, above: 1.2em + tab-h / 2, below: 1.2em,
+  stroke: frame, inset: (x: 11pt, top: 11pt, bottom: 9pt),
 )[
-  #kicker(label, fill: accent.darken(15%), size: ts.xs + 0.6pt)
-  #if title != none [ #h(4pt) #text(font: font-display, stretch: 75%, weight: 700,
-      size: ts.base + 1pt, upper(title)) ]
-  #v(-2pt)
+  #place(top + left, dy: -11pt - tab-h / 2, label-tab(label, fill: tab-fill, txt: tab-txt))
+  #if title != none { block(above: 0pt, below: 5pt, display(title, size: ts.md)) }
   #set text(size: 0.95em)
   #body
 ]
 
-#let note(body, title: none, breakable: false) = _callout("Note", c.steel-600, c.paper-dk, body, title: title, breakable: breakable)
-#let warn(body, title: none)    = _callout("Warning",   c.red,       rgb("#F3DED4"), body, title: title)
-#let deep(body, title: none)    = _callout("Under the hood", c.amber-600, c.amber-100, body, title: title)
-#let changed(v, body, title: none) = _callout("Changed in yabiir " + str(v), c.blue, rgb("#DCE4EA"), body, title: title)
+#let note(body, title: none, breakable: false) = _callout("Note", body, title: title, breakable: breakable)
+#let warn(body, title: none)    = _callout("Warning", body, title: title, frame: 1.5pt + c.ink, tab-fill: c.yellow, tab-txt: c.ink)
+#let deep(body, title: none)    = _callout("Under the hood", body, title: title)
+// Book-specific, no v2 design: a callout like the others, labelled with the release.
+#let changed(v, body, title: none) = _callout("Changed in yabiir " + str(v), body, title: title)
 
 // Editorial marker: highlights a passage flagged for revision (remove before publishing)
 #let flagged(body) = highlight(fill: rgb("#F6B9A8"), extent: 1pt, text(fill: c.ink, body))
@@ -157,8 +195,7 @@
 #let status(body) = block(width: 100%, above: 0pt, below: 1.6em, breakable: false,
   stroke: (y: 0.5pt + c.paper-dk2), inset: (y: 6pt),
   grid(columns: (auto, 1fr), column-gutter: 10pt, align: (left + horizon, left + horizon),
-    box(fill: c.amber-400, inset: (x: 4pt, y: 2pt),
-      text(font: font-mono, top-edge: 0.698em, size: ts.xs + 0.6pt, weight: 700, fill: c.ink, tracking: 0.15em, "DRAFT")),
+    label-tab("Draft", fill: c.brand),
     text(size: ts.sm + 1pt, fill: c.steel-600, body)))
 
 // Still to write (end of an incipient chapter). Remove as the chapter fills in.
@@ -173,29 +210,26 @@
 
 // Key-takeaways box (end of chapter)
 #let takeaways(..items) = block(
-  width: 100%, above: 1.6em, below: 1.2em, breakable: false,
-  fill: pv(c.ink, none), stroke: pv(none, 1pt + c.ink), inset: 14pt,
+  width: 100%, above: 1.6em + tab-h / 2, below: 1.2em, breakable: false,
+  stroke: 0.75pt + c.brand, inset: (x: 12pt, top: 13pt, bottom: 11pt),
 )[
-  #set text(fill: pv(c.paper, c.ink), size: 0.95em)
-  #show raw.where(block: false): it => box(fill: pv(c.steel-800, none), inset: (x: 2.5pt), outset: (y: 2.5pt),
-    text(font: font-mono, top-edge: 0.698em, size: 7.8pt * 1.08, fill: pv(c.amber-200, c.ink), it.text))
-  #kicker("Key takeaways", fill: pv(c.amber-400, c.amber-txt))
-  #v(2pt)
-  #set list(marker: text(fill: c.amber-400)[■], body-indent: 7pt)
+  #place(top + left, dy: -13pt - tab-h / 2, label-tab("Key takeaways", fill: c.brand))
+  #set text(size: 0.95em)
+  #set list(marker: text(fill: c.ink)[–], body-indent: 7pt)
   #for i in items.pos() [ - #i ]
 ]
 
-// Terminal / log output block (light variant of code)
+// Terminal / log output block: a sibling of the listings. Same 0.5pt ink frame and mono
+// caption above, but plain paper (the page colour) where code has paper-dk, and no gutter:
+// fill alone tells output from code. Print: frame only, as for listings.
 #let output(body, title: "output", size: 7.2pt, breakable: false) = block(
   width: 100%, above: 1em, below: 1em, breakable: breakable,
-  stroke: 0.75pt + c.paper-dk2, fill: pv(c.white, none), inset: 0pt,
 )[
-  #block(width: 100%, fill: pv(c.paper-dk, none), stroke: pv(none, (bottom: 0.5pt + c.paper-dk2)),
-    inset: (x: 8pt, y: 3pt), below: 0pt,
-    kicker(title, fill: c.steel-600, size: ts.xs + 0.4pt))
+  #block(below: 3pt, sticky: true,
+    kicker(if title == "output" { "Output" } else { "Output · " + title }, size: ts.xs + 1pt))
   #show raw.where(block: true): r => block(width: 100%, text(font: font-mono, top-edge: 0.698em, size: size, fill: c.steel-800, r.text))
   #set par(justify: false, leading: 0.5em)
-  #block(inset: (x: 8pt, y: 7pt), above: 0pt,
+  #block(width: 100%, above: 0pt, breakable: breakable, stroke: 0.5pt + c.ink, inset: (x: 8pt, y: 7pt),
     text(font: font-mono, top-edge: 0.698em, size: size, fill: c.steel-800, body))
 ]
 
@@ -204,7 +238,7 @@
   breakable: false, align(left)[
     #set par(justify: false)
     #text(size: ts.md, fill: c.steel-700, emph(body))
-    #if source != none { v(-0.3em); align(right, text(size: ts.sm, fill: c.amber-txt, [— ] + source)) }
+    #if source != none { v(-0.3em); align(right, text(size: ts.sm, fill: c.brand-txt, [— ] + source)) }
   ]))
 
 // ─── Syntax (railroad) diagrams ─────────────────────────────────────────────
@@ -240,7 +274,7 @@
     (w: 0pt, up: 0pt, down: 0pt, draw: (x, y) => ())
   } else if n.kind == "box" {
     let label = if n.round { text(font: font-mono, top-edge: 0.698em, size: 8pt, weight: 700, fill: c.ink, n.label) }
-                else { text(font: "Hanken Grotesk", size: 8.4pt, style: "italic", fill: c.ink, n.label) }
+                else { text(font: font-body, size: 8.4pt, style: "italic", fill: c.ink, n.label) }
     let w = measure(label).width + if n.round { 14pt } else { 12pt }
     let h = _rr-h
     let (fill, stroke) = if n.new { (c.amber-200, 1pt + c.amber-600) }
@@ -323,12 +357,11 @@
   }
 }
 
+// Book-specific, no v2 design: framed like an output panel, with the title as its caption.
 #let syntax(diagram, title: "Syntax so far") = block(width: 100%, above: 1.1em, below: 1.1em,
-  breakable: false, stroke: 0.75pt + c.paper-dk2, fill: pv(c.white, none), inset: 0pt)[
-  #block(width: 100%, fill: pv(c.paper-dk, none), stroke: pv(none, (bottom: 0.5pt + c.paper-dk2)),
-    inset: (x: 8pt, y: 3pt), below: 0pt,
-    kicker(title, fill: c.steel-600, size: ts.xs + 0.4pt))
-  #block(inset: (x: 10pt, y: 9pt), above: 0pt, width: 100%, align(center, layout(size => {
+  breakable: false)[
+  #block(below: 3pt, sticky: true, kicker(title, size: ts.xs + 1pt))
+  #block(inset: (x: 10pt, y: 9pt), above: 0pt, width: 100%, stroke: 0.5pt + c.ink, align(center, layout(size => {
     let n = _rr-layout(diagram)
     let lead = 12pt
     let pad = 3pt
@@ -379,6 +412,12 @@
 
 // Two digits for chapters 1-9 ("01"); numbering("01", n) would give "010" from 10 on.
 #let chapter-num(m, n) = if m == "appendix" { numbering("A", n) } else if m == "source" { numbering("S.1", n) } else { let k = shift-chapter(n); if k < 10 { "0" + str(k) } else { str(k) } }
+// "Listing 3.1", "Listing A.2": the chapter's number and the listing's count in it
+#let listing-label() = {
+  let m = mode-at(here())
+  let ch = chap-of(counter(heading).get())
+  "Listing " + chapter-num(m, ch).trim("0", at: start, repeat: false) + "." + str(listing.get().first())
+}
 #let appendices(body) = {
   group-start[Appendices]
   counter(heading).update(0)
@@ -444,7 +483,7 @@
     else if l.starts-with("»") { labels.push(none); clean.push(l.trim("»", at: start)) }
     else { labels.push(nums.at(k, default: none)); clean.push(l); k += 1 }
   }
-  let listing = raw(clean.join("\n"), block: true, lang: code.lang)
+  let listing-raw = raw(clean.join("\n"), block: true, lang: code.lang)
   assert(k == nums.len(), message: path + ": listing has " + str(k) + " lines, ranges cover " + str(nums.len()))
   let marks = (:)
   for (i, nt) in notes.enumerate() {
@@ -454,33 +493,35 @@
   let first = lines.first().first()
   let last = lines.last().last()
   let url = src-base + tag + "/" + root + path + "#L" + str(first) + "-L" + str(last)
-  spread(brk => block(breakable: brk, above: 1.2em, below: 1.2em, width: 100%)[
-    #_code-mark("code-start")
-    #block(width: 100%, below: 0pt, fill: pv(c.black, none),
-      stroke: pv((left: 3pt + c.amber-400), (left: 3pt + c.amber-400, bottom: 0.5pt + c.paper-dk2)),
-      inset: (left: 11pt, right: 9pt, y: 5pt),
-      grid(columns: (1fr, auto), align: (left, right),
-        link(url, text(font: font-mono, top-edge: 0.698em, size: 6.6pt, fill: pv(c.amber-300, c.amber-txt), path)),
-        text(font: font-mono, top-edge: 0.698em, size: 6.6pt, fill: c.steel-400,
-          tag + " · L" + str(first) + "–" + str(last))))
-    #{
-      // own dark block (instead of the global raw style) so the file bar sits flush on top
-      show raw.where(block: true): it => block(width: 100%, above: 0pt, breakable: true,
-        fill: pv(c.ink, none), stroke: (left: 3pt + c.amber-400), inset: (left: 11pt, right: 9pt, top: 7pt, bottom: 9pt))[
-        #set par(justify: false, leading: 0.55em)
-        #set text(font: font-mono, top-edge: 0.698em, size: size, fill: pv(c.paper, c.ink))
-        #it.lines.join(linebreak())
-      ]
-      show raw.line: it => {
-        let lab = labels.at(it.number - 1, default: none)
-        box(width: 2.4em, align(right, text(fill: c.steel-500, if lab != none { str(lab) })))
-        h(1em)
-        it.body
-        if lab != none and str(lab) in marks { h(1fr); _badge(marks.at(str(lab))) }
+  // Book-specific, no v2 design: a v2 listing (caption above, light framed panel, gutter of
+  // line numbers), its caption also linking the file at the pinned tag. The gutter numbers
+  // are the source file's lines, not the listing's.
+  listing.step()
+  spread(brk => block(breakable: brk, above: 1.3em, below: 1.2em, width: 100%)[
+    #block(below: 3pt, sticky: true, grid(columns: (1fr, auto), column-gutter: 8pt,
+      kicker([#context listing-label() · #link(url, text(fill: c.brand-txt, path))], size: ts.xs + 1pt),
+      kicker(tag + " · L" + str(first) + "–" + str(last), size: ts.xs + 1pt, fill: c.steel-500)))
+    #block(width: 100%, above: 0pt, breakable: brk, fill: pv(c.paper-dk, none), stroke: 0.5pt + c.ink)[
+      #_code-mark("code-start")
+      #set par(justify: false)
+      #set text(font: font-mono, top-edge: 0.698em, size: size, fill: c.ink)
+      #{
+        // its own rule, instead of the global one: no caption or counter of its own
+        let strut = box(width: 0pt, hide[X])
+        show raw.where(block: true): it => grid(columns: (auto, 1fr), row-gutter: 0.55em,
+          inset: (x, y) => (left: if x == 0 { 6pt } else { 7pt }, right: if x == 0 { 5pt } else { 6pt },
+            top: if y == 0 { 7pt } else { 0pt }, bottom: if y == it.lines.len() - 1 { 7pt } else { 0pt }),
+          align: (x, y) => if x == 0 { right } else { left },
+          grid.vline(x: 1, stroke: 0.5pt + c.ink),
+          ..it.lines.map(l => {
+            let lab = labels.at(l.number - 1, default: none)
+            (text(fill: c.steel-500, if lab != none { str(lab) }),
+             [#l.body#strut#if lab != none and str(lab) in marks { h(1fr); _badge(marks.at(str(lab))) }])
+          }).flatten())
+        listing-raw
       }
-      listing
-    }
-    #_code-mark("code-end")
+      #_code-mark("code-end")
+    ]
   ])
   // The notes are prose: they may follow the listing onto any page.
   if notes.len() > 0 {
@@ -519,7 +560,7 @@
   let found = query(target)
   if found.len() > 0 {
     let el = found.first()
-    if el.func() == metadata { link(target, text(fill: c.amber-txt, weight: 600, "Part " + numbering("I", el.value.n))) }
+    if el.func() == metadata { link(target, text(fill: c.brand-txt, weight: 600, "Part " + numbering("I", el.value.n))) }
     else { ref(target) }
   } else {
     if review-mode and str(target) not in planned { return review-placeholder(target) }
@@ -530,37 +571,43 @@
 
 // ─── Part divider (full dark page) ─────────────────────────────────────────
 #let part-counter = counter("isss-part")
+#let doc-title = state("isss-doc-title", "")
 
 #let part(title, blurb: none, label: none) = {
   pagebreak(weak: true, to: "odd")
   part-counter.step()
-  page(fill: pv(c.black, none), header: none, footer: none, margin: (x: 2.2cm + bleed, y: 2.6cm + bleed))[
+  page(header: none, footer: none, margin: (x: 2.2cm + bleed, y: 2.6cm + bleed))[
     #context {
       let n = part-counter.get().first()
       [#metadata((title: title, n: n)) <isss-part>]
       bookmark("Part " + numbering("I", n) + " · " + title)
       if label != none { [#metadata((title: title, n: n)) #label] }
       v(1fr)
-      kicker("Part " + numbering("I", n), fill: pv(c.amber-400, c.amber-txt), size: ts.base)
-      v(6pt)
-      line(length: 3cm, stroke: 4pt + c.amber-400)
-      v(10pt)
-      par(leading: 0.15em, display(title, size: ts.x4, weight: 800, fill: pv(c.paper, c.ink), tracking: -0.01em))
+      // the data plate: a framed row, the part number in a blue cell
+      block(width: 100%, stroke: 0.75pt + c.ink, grid(columns: (auto, 1fr),
+        grid.cell(fill: c.brand, inset: (x: 16pt, y: 12pt), align: center + horizon,
+          display(numbering("I", n), size: ts.x4, fill: c.paper)),
+        grid.cell(inset: (x: 14pt, y: 12pt), align: left + horizon, {
+          kicker("Part " + numbering("I", n) + " · " + doc-title.get(), size: ts.sm)
+          v(4pt)
+          par(leading: 0.2em, justify: false, display(title, size: ts.x3 + 4pt))
+        })))
       if blurb != none {
         v(14pt)
-        block(width: 80%, text(font: font-body, size: ts.md, fill: pv(c.steel-300, c.steel-600), blurb))
+        block(width: 80%, text(font: font-body, size: ts.md, fill: c.steel-600, blurb))
       }
       v(2fr)
-      kicker("Industrial Strength Software Services", fill: c.steel-500, size: ts.xs + 0.6pt)
+      grid(columns: (auto, 1fr), column-gutter: 6pt, align: horizon,
+        bolt(height: 10pt), kicker("Industrial Strength Software Services", fill: c.steel-500, size: ts.xs + 0.6pt))
     }
   ]
 }
 
 // ─── Table of contents (parts + chapters + sections) ───────────────────────
 #let toc() = {
-  display("Contents", size: ts.x3, weight: 800)
+  display("Contents", size: ts.x3)
   v(-4pt)
-  line(length: 100%, stroke: 3pt + c.amber-400)
+  line(length: 100%, stroke: 0.75pt + c.ink)
   v(10pt)
   context {
     let items = query(selector(<isss-part>).or(heading.where(level: 2)).or(heading.where(level: 3)))
@@ -572,7 +619,7 @@
         block(above: 0pt, below: 10pt, link(loc)[
           #kicker("Part " + numbering("I", it.value.n), size: ts.sm)
           #h(6pt)
-          #display(it.value.title, size: ts.md, weight: 800)
+          #display(it.value.title, size: ts.md + 1pt)
         ])
       } else if it.level == 2 {
         let m = mode-at(loc)
@@ -580,7 +627,7 @@
         block(above: if m == "source" { 8pt } else { 14pt }, below: 7pt, link(loc, grid(
           columns: (2.6em, 1fr, auto), align: (left + bottom, left + bottom, right + bottom),
           text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600, fill: c.amber-txt)[#if num != none { num }],
-          [#display(it.body, size: ts.base + 2pt, weight: 700) #box(width: 1fr, repeat(text(fill: c.steel-300, size: ts.sm)[.#h(2pt)]))],
+          [#display(it.body, size: ts.base + 2.5pt) #box(width: 1fr, repeat(text(fill: c.steel-300, size: ts.sm)[.#h(2pt)]))],
           text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600)[#pg],
         )))
       } else {
@@ -602,16 +649,17 @@
   margin: (x: 2.2cm + bleed, top: 2.4cm + bleed, bottom: 2cm + bleed),
 )[
   #set text(fill: pv(c.paper, c.ink))
-  #grid(columns: (1fr, auto),
-    kicker("ISSS // Technical Series", fill: pv(c.amber-400, c.amber-txt), size: ts.sm),
+  #grid(columns: (auto, 1fr, auto), column-gutter: 6pt, align: horizon,
+    bolt(height: 12pt),
+    kicker("ISSS · Technical series", fill: pv(c.brand-pale, c.brand-txt), size: ts.sm),
     kicker(edition, fill: c.steel-400, size: ts.sm))
   #v(4pt)
   #line(length: 100%, stroke: 0.75pt + c.steel-700)
   #v(1fr)
-  #if band != none { block(width: 100%, fill: c.amber-400, inset: (x: 10pt, y: 6pt),
-    kicker(band, fill: c.black, size: ts.sm)) }
+  #if band != none { block(width: 100%, fill: c.brand, inset: (x: 10pt, y: 6pt),
+    kicker(band, fill: c.paper, size: ts.sm)) }
   #v(14pt)
-  #par(leading: 0.1em, display(if display-title != none { display-title } else { title }, size: ts.x5 + 10pt, weight: 800, fill: pv(c.paper, c.ink), tracking: -0.02em))
+  #par(leading: 0.15em, display(if display-title != none { display-title } else { title }, size: ts.x5 + 10pt, fill: pv(c.paper, c.ink)))
   #v(18pt)
   #block(width: 85%, par(justify: false, text(size: ts.lg, fill: pv(c.steel-300, c.steel-600), subtitle)))
   #v(2fr)
@@ -625,6 +673,7 @@
 // ─── Main template ─────────────────────────────────────────────────────────
 #let book(title: "", display-title: none, subtitle: none, author: none, credit: none, edition: none, band: none, cover: true, body) = {
   set document(title: title, author: if author != none { author } else { () })
+  doc-title.update(title)
 
   set page(
     width: page-w, height: page-h,  // ~7 × 10 in technical book trim; print adds bleed
@@ -643,20 +692,18 @@
       if chap == none { return }
       let num = if chap.numbering != none {
         let m = mode-at(chap.location())
-        (if m == "appendix" { "Appendix " } else if m == "source" { "Walkthrough " } else { "" }) + chapter-num(m, chap-of(counter(heading).at(chap.location()))) + " // "
+        (if m == "appendix" { "Appendix " } else if m == "source" { "Walkthrough " } else { "" }) + chapter-num(m, chap-of(counter(heading).at(chap.location()))) + " · "
       } else { "" }
-      set text(font: font-mono, top-edge: 0.698em, size: ts.xs + 0.6pt, fill: c.steel-500, tracking: 0.12em)
+      set text(font: font-mono, top-edge: 0.698em, size: ts.xs + 1pt, fill: c.steel-500)
       grid(columns: (1fr, auto),
-        upper(num + chap.body), upper(title))
+        num + chap.body, title)
       v(-6pt)
       line(length: 100%, stroke: 0.5pt + c.paper-dk2)
     },
     footer: context {
       let pg = counter(page).display("1")
       let is-odd = calc.odd(here().page())
-      let num = if for-print { text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600, fill: c.ink, pg) }
-        else { box(fill: c.ink, inset: (x: 5pt, y: 2.5pt),
-          text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600, fill: c.amber-400, pg)) }
+      let num = text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600, fill: c.ink, pg)
       if is-odd { align(right, num) } else { align(left, num) }
     },
   )
@@ -664,18 +711,15 @@
   set text(font: font-body, size: ts.base, fill: c.ink, lang: "en", hyphenate: true,
            number-type: "lining")
   set par(justify: true, leading: 0.72em, spacing: 1.05em, first-line-indent: 0pt)
-  set list(marker: (text(fill: c.amber-600)[■], text(fill: c.steel-500)[–]), indent: 4pt, body-indent: 6pt)
+  set list(marker: (text(fill: c.ink)[–], text(fill: c.steel-500)[–]), indent: 4pt, body-indent: 6pt)
   set enum(indent: 4pt, body-indent: 6pt,
-    numbering: n => text(font: font-mono, top-edge: 0.698em, weight: 600, fill: c.amber-txt, size: 0.9em, str(n) + "."))
+    numbering: n => text(font: font-mono, top-edge: 0.698em, weight: 600, fill: c.ink, size: 0.9em, str(n) + "."))
   set terms(separator: [ — ], hanging-indent: 1.2em)
   show strong: set text(weight: 700)
-  // Space Grotesk ships no italic, so Typst would set _emphasis_ upright and it would vanish.
-  // Hanken Grotesk, already the body fallback, has one; emphasis uses it.
-  show emph: set text(font: ("Hanken Grotesk",))
   show link: it => {
-    if type(it.dest) == str { text(fill: pv(c.blue, c.ink), it) } else { it }
+    if type(it.dest) == str { text(fill: pv(c.brand-txt, c.ink), it) } else { it }
   }
-  show ref: it => text(fill: c.amber-txt, weight: 600, it)
+  show ref: it => text(fill: c.brand-txt, weight: 600, it)
   set footnote.entry(separator: line(length: 25%, stroke: 0.5pt + c.steel-400))
   show footnote.entry: set text(size: ts.sm)
 
@@ -703,10 +747,10 @@
           line(length: 100%, stroke: 0.5pt + c.steel-300))
         #v(4pt)
         #grid(columns: if num != none { (auto, 1fr) } else { (1fr,) }, column-gutter: 10pt, align: bottom,
-          ..(if num != none { (text(font: font-display, stretch: 75%, weight: 800, size: ts.x3, fill: c.amber-400, num),) } else { () }),
-          par(leading: 0.12em, justify: false, display(it.body, size: ts.xl + 2pt, weight: 800)))
+          ..(if num != none { (display(num, size: ts.x3, fill: c.brand),) } else { () }),
+          par(leading: 0.12em, justify: false, display(it.body, size: ts.xl + 2pt)))
         #v(2pt)
-        #line(length: 100%, stroke: 3pt + c.amber-400)
+        #line(length: 100%, stroke: 0.75pt + c.ink)
         #v(8pt)
       ]
       return
@@ -716,63 +760,79 @@
     let app = m == "appendix"
     let num = if it.numbering != none { chapter-num(m, chap-of(counter(heading).get())) } else { none }
     v(2.4cm)
-    block(below: 0pt)[
-      #if num != none {
-        grid(columns: (auto, 1fr), column-gutter: 8pt, align: bottom,
-          kicker(if app { "Appendix" } else { "Chapter" }, size: ts.sm),
-          line(length: 100%, stroke: 0.5pt + c.steel-300))
-        v(-2pt)
-        text(font: font-display, stretch: 75%, weight: 800, size: ts.x5, fill: c.amber-400, num)
-        v(-34pt)
-      }
-      #par(leading: 0.12em, justify: false,
-        display(it.body, size: ts.x3 + 4pt, weight: 800, tracking: -0.01em))
-    ]
-    v(10pt)
-    line(length: 100%, stroke: 4pt + c.amber-400)
-    v(22pt)
+    // The data plate: one framed row, the number in a blue cell, a mono line above the title
+    let label = (if app { "Appendix " } else if num != none { "Chapter " } else { "" }) + (if num != none { num + " · " } else { "" }) + doc-title.get()
+    block(width: 100%, below: 0pt, stroke: 0.75pt + c.ink, grid(
+      columns: if num != none { (auto, 1fr) } else { (1fr,) },
+      ..(if num != none { (grid.cell(fill: c.brand, inset: (x: 12pt, y: 10pt), align: center + horizon,
+          display(num, size: ts.x4, fill: c.paper)),) } else { () }),
+      grid.cell(inset: (x: 14pt, top: 11pt, bottom: 13pt), align: left + horizon, {
+        kicker(label, size: ts.sm)
+        v(5pt)
+        par(leading: 0.2em, justify: false, display(it.body, size: ts.x3 + 2pt))
+      })))
+    v(26pt)
   }
 
   show heading.where(level: 3): it => block(above: 2.4em, below: 1.08em, sticky: true)[
     #if it.numbering != none {
-      text(font: font-mono, top-edge: 0.698em, size: ts.sm + 1pt, weight: 600, fill: c.amber-txt,
+      text(font: font-mono, top-edge: 0.698em, size: ts.sm + 1pt, weight: 600, fill: c.brand-txt,
         counter(heading).display(it.numbering))
       h(8pt)
     }
-    #display(it.body, size: ts.lg + 1pt, weight: 800)
+    #display(it.body, size: ts.lg + 2pt)
     #v(-8pt)
     #line(length: 100%, stroke: 0.75pt + c.ink)
   ]
 
   show heading.where(level: 4): it => block(above: 1.5em, below: 0.7em, sticky: true)[
-    #box(width: 6pt, height: 6pt, fill: c.amber-400, baseline: -1pt)
-    #h(5pt)
-    #display(it.body, size: ts.md, weight: 700)
+    #if it.numbering != none {
+      text(font: font-mono, top-edge: 0.698em, size: ts.sm, weight: 600, fill: c.steel-600,
+        counter(heading).display(it.numbering))
+      h(7pt)
+    }
+    #display(it.body, size: ts.md + 1pt)
   ]
 
   show heading.where(level: 5): it => block(above: 1.2em, below: 0.6em, sticky: true,
     kicker(it.body, fill: c.ink, size: ts.sm))
 
   // Code ----------------------------------------------------------------
-  set raw(theme: pv("isss-dark.tmTheme", "isss-print.tmTheme"))
+  // Code is set on a light panel in both editions, so both use the light theme.
+  set raw(theme: "isss-print.tmTheme")
   show raw: set text(font: font-mono, top-edge: 0.698em)
-  show raw.where(block: true): set text(size: 7.8pt)
+  // 7.4pt, not 7.8: the line-number gutter takes width, and lines must still fit the 138 mm
+  // measure.
+  show raw.where(block: true): set text(size: 7.4pt)
   show raw.where(block: false): set text(size: 1.05em)   // Typst already scales raw to 0.8em; net ≈ 0.84em of surrounding text (body, footnotes, tables)
-  show raw.where(block: true): it => spread(brk => block(
-    width: 100%, above: 1em, below: 1.1em, breakable: brk,
-    fill: pv(c.ink, none), stroke: (left: 3pt + c.amber-400),
-    inset: (left: 11pt, right: 9pt, y: 9pt),
-  )[
-    #if it.lang != none {
-      place(top + right, dx: 4pt, dy: -5pt,
-        text(font: font-mono, top-edge: 0.698em, size: 6pt, fill: c.steel-500, tracking: 0.15em, upper(it.lang)))
-    }
-    #_code-mark("code-start")
-    #set par(justify: false, leading: 0.55em)
-    #set text(fill: pv(c.paper, c.ink))
-    #it
-    #_code-mark("code-end")
-  ])
+  // Light code: a paper-dk panel (no fill in print), a 0.5pt ink frame, a line-number gutter
+  // behind a 0.5pt rule, and a mono caption above ("Listing 3.1"). One grid row per line, so
+  // a line that wraps keeps its number beside its first row and the block can break by line.
+  show raw.where(block: true): it => {
+    listing.step()
+    let strut = box(width: 0pt, hide[X])
+    let rows = it.lines.map(l => (
+      text(fill: c.steel-500, str(l.number)),
+      l.body + strut,
+    )).flatten()
+    spread(brk => block(width: 100%, above: 1.3em, below: 1.2em, breakable: brk)[
+      #block(below: 3pt, sticky: true, grid(columns: (1fr, auto),
+        kicker(context listing-label(), size: ts.xs + 1pt),
+        if it.lang != none { kicker(it.lang, size: ts.xs + 1pt, fill: c.steel-500) }))
+      #block(width: 100%, above: 0pt, breakable: brk, fill: pv(c.paper-dk, none), stroke: 0.5pt + c.ink)[
+        #_code-mark("code-start")
+        #set par(justify: false)
+        #set text(fill: c.ink)
+        #grid(columns: (auto, 1fr), row-gutter: 0.55em,
+          inset: (x, y) => (left: if x == 0 { 6pt } else { 7pt }, right: if x == 0 { 5pt } else { 6pt },
+            top: if y == 0 { 7pt } else { 0pt }, bottom: if y == it.lines.len() - 1 { 7pt } else { 0pt }),
+          align: (x, y) => if x == 0 { right } else { left },
+          grid.vline(x: 1, stroke: 0.5pt + c.ink),
+          ..rows)
+        #_code-mark("code-end")
+      ]
+    ])
+  }
   show raw.where(block: false): it => box(
     fill: pv(c.paper-dk, none), inset: (x: 2.5pt), outset: (y: 2.5pt),
     text(fill: c.ink, it),
@@ -780,15 +840,14 @@
 
   // Tables --------------------------------------------------------------
   set table(
-    stroke: (x, y) => (bottom: if for-print and y == 0 { 1pt + c.ink } else { 0.5pt + c.paper-dk2 },
+    // Header row: pale blue under ink text. #8FB0CC is about a 44% tint, so print keeps it.
+    fill: (x, y) => if y == 0 { c.brand-pale },
+    stroke: (x, y) => (bottom: if y == 0 { 0.75pt + c.ink } else { 0.5pt + c.paper-dk2 },
       top: if y == 0 { 1.5pt + c.ink }),
     inset: (x: 6pt, y: 5pt),
     align: left,
-    fill: (x, y) => if y == 0 and not for-print { c.ink },
   )
-  show table.cell.where(y: 0): set text(font: font-display, stretch: 75%, weight: 700,
-    size: ts.base, fill: pv(c.amber-400, c.ink), tracking: 0.06em)
-  show table.cell.where(y: 0): it => upper(it)
+  show table.cell.where(y: 0): set text(font: font-display, size: ts.base + 1pt, fill: c.ink)
   show table: set text(size: ts.sm + 1pt)
   show table: set par(justify: false)
   // Tables never break across pages (STYLE.md §7), figure or not.
@@ -814,6 +873,7 @@
     counter(figure.where(kind: image)).update(0)
     counter(figure.where(kind: table)).update(0)
     counter(figure.where(kind: raw)).update(0)
+    listing.update(0)
     it
   }
 

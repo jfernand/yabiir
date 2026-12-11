@@ -8,9 +8,9 @@ digraph btree {
 
   root [label=<
     <table border="0" cellborder="1" cellspacing="0" cellpadding="5" color="#3A3A3A">
-      <tr><td port="p0" width="10" bgcolor="#FFE280"> </td>
-          <td bgcolor="#FFE280"><b>c64</b></td>
-          <td port="p1" width="10" bgcolor="#FFE280"> </td></tr>
+      <tr><td port="p0" width="10" bgcolor="#C4D4E4"> </td>
+          <td bgcolor="#C4D4E4"><b>c64</b></td>
+          <td port="p1" width="10" bgcolor="#C4D4E4"> </td></tr>
     </table>>];
 
   left [label=<
@@ -20,9 +20,9 @@ digraph btree {
 
   right [label=<
     <table border="0" cellborder="1" cellspacing="0" cellpadding="5" color="#3A3A3A">
-      <tr><td bgcolor="#FFE280">ibm-pc</td><td bgcolor="#FFE280"><b>zx-spectrum</b></td></tr>
+      <tr><td bgcolor="#C4D4E4">ibm-pc</td><td bgcolor="#C4D4E4"><b>zx-spectrum</b></td></tr>
     </table>>];
 
   root:p0:s -> left:n;
-  root:p1:s -> right:n [color="#C98A00", penwidth=1.6];
+  root:p1:s -> right:n [color="#2E5C8A", penwidth=1.6];
 }

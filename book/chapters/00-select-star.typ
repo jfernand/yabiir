@@ -48,7 +48,7 @@ a putting together. In computer science a _grammar_ is the set of rules that say
 a language are put together, and the _syntax_ of a language is what those rules describe: the shape
 its phrases have on the page, before anything is said about what they mean.] It grows with the book:
 each time a section adds to the SQL it handles, a diagram like this one shows the whole of it so far,
-read left to right along the line, with the new part in amber.#footnote[These are _syntax diagrams_,
+read left to right along the line, with the new part highlighted.#footnote[These are _syntax diagrams_,
 or _railroad diagrams_: a fork in the line is a choice, a line that bypasses a box makes it optional.
 Niklaus Wirth drew Pascal's grammar this way @jensen1974pascal; SQLite's documentation still draws
 its SQL like this, and Douglas Crockford drew JSON's on json.org.]
@@ -296,8 +296,8 @@ order. @ch-keydir adds the first condition that drops rows, and the index that a
 
 // chapter-status:begin
 // stage: research-done
-// revision: 4
-// body: 38261bc6a749
+// revision: 5
+// body: ce8f34637bad
 // activity: 2026-11-22 | r3 | stage | yabiir | note | migrated from Incipient; text complete, not reviewed by the author
 // activity: 2026-11-23 | r3 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete
 // chapter-status:end

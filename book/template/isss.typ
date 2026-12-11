@@ -190,9 +190,13 @@
 // Editorial marker: highlights a passage flagged for revision (remove before publishing)
 #let flagged(body) = highlight(fill: rgb("#F6B9A8"), extent: 1pt, text(fill: c.ink, body))
 
-// Draft status under a chapter opener: what state the chapter is in. A red frame and tab,
-// so it can't be mistaken for a Warning.
-#let status(body) = _callout("Draft", text(fill: c.steel-600, body), frame: 1pt + c.red, tab-fill: c.red, tab-txt: c.paper)
+// Draft status under a chapter opener: what state the chapter is in. A running status line,
+// so a brand tab between hairlines, not a callout.
+#let status(body) = block(width: 100%, above: 0pt, below: 1.6em, breakable: false,
+  stroke: (y: 0.5pt + c.paper-dk2), inset: (y: 6pt),
+  grid(columns: (auto, 1fr), column-gutter: 10pt, align: (left + horizon, left + horizon),
+    label-tab("Draft", fill: c.brand),
+    text(size: ts.sm + 1pt, fill: c.steel-600, body)))
 
 // Still to write (end of an incipient chapter). Remove as the chapter fills in.
 #let todo(..items) = block(width: 100%, above: 1.6em, below: 1.2em, breakable: false,

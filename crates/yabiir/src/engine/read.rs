@@ -1,4 +1,4 @@
-//! The read path: `get`, `fold`, `list_keys` and `scan`.
+//! The read path: `get`, `fold`, `list_keys`, `scan` and `scan_keys`.
 //!
 //! A read is two steps: look the key up in the keydir, then read the value
 //! from the file the entry names. No lock is held across the second step, so
@@ -197,6 +197,47 @@ impl Engine {
             .read()
             .map(|pair| pair.map(|(key, value)| (key.into_vec(), value)))
             .collect()
+    }
+
+    /// Every live key between `start` and `end`, in key order, without
+    /// their values: the keys are copied out of the keydir under its read
+    /// lock, and nothing is read from disk. Needs a sorted keydir, like
+    /// [`scan`](Self::scan), and returns [`Error::Unordered`] on a hashed
+    /// one.
+    pub fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<Vec<u8>>> {
+        self.scan_keys_page(start, end, Direction::Forward, usize::MAX)
+    }
+
+    /// One page of [`scan_keys`](Self::scan_keys): up to `limit` live keys
+    /// between `start` and `end`, in key order or, with
+    /// [`Direction::Reverse`], in reverse key order, as of one instant.
+    /// Nothing is read from disk. Page through a range the way
+    /// [`scan_page`](Self::scan_page) describes.
+    pub fn scan_keys_page(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.keydir
+            .with_read(|keydir| {
+                let range = keydir
+                    .range(start, end)
+                    .ok_or(Error::Unordered)?;
+                let key = |(key, _): (&[u8], &KeydirEntry)| key.to_vec();
+                Ok(match direction {
+                    Direction::Forward => range
+                        .take(limit)
+                        .map(key)
+                        .collect(),
+                    Direction::Reverse => range
+                        .rev()
+                        .take(limit)
+                        .map(key)
+                        .collect(),
+                })
+            })
     }
 
     /// How many live keys lie between `start` and `end`, counted in the

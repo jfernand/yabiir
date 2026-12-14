@@ -24,7 +24,8 @@ Sheehy & Smith's 2010 paper (included locally at [`refs/bitcask-intro.pdf`](refs
   traffic
 - A choice of keydir per open, `Options::key_order`: `KeyOrder::Hashed` (the default, fastest point lookups) or
   `KeyOrder::Sorted`, which adds `Engine::scan(start, end)` for ranges of keys in order, `Engine::scan_page` for a
-  page of one either way (with a limit and versions), and makes `fold`/`list_keys` return keys in order. Nothing
+  page of one either way (with a limit and versions), `Engine::scan_keys` / `scan_keys_page` for the keys alone
+  (straight from the keydir, no disk reads), and makes `fold`/`list_keys` return keys in order. Nothing
   about it is stored on disk, so a store opens either way. `crates/yabiir/benches/keydir_order.rs` measures what the order costs
 - A process-level single-writer lock, so two writable (`is_read_write: true`) handles can't corrupt the same directory
 - A small SQL front end over a store, in its own crate (`yabiir-sql`): `SELECT [DISTINCT] * | key | value [WHERE key =
@@ -233,7 +234,8 @@ kotlin/gradlew -p kotlin check               # the Kotlin port, and its differen
 
 The proptest model test runs random sequences of `put`/`delete`/`get`/`reopen`/`merge` and write batches with
 conditions against a plain map as the reference model, over a small, deliberately-colliding key alphabet, and checks
-values, versions, and paged scans both ways. The races (a merge between a lookup and its read, a write during a
+values, versions, random ranges in every scan form (`scan`, `scan_page`, `scan_keys`, `scan_keys_page`, `count`), and
+paged scans both ways. The races (a merge between a lookup and its read, a write during a
 merge, two writes to one key) are unit tests in `crates/yabiir/src/engine/tests/races.rs`: each uses a hook to stop
 one thread at the exact point of interest, so none depends on timing. `engine/tests/batches.rs` cuts a batch's record
 at every byte, as a crash would, and checks that recovery keeps all of it or none.

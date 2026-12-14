@@ -1,7 +1,8 @@
 //! Property-based model test (`docs/bitcask-implementation-plan.md` §10):
-//! random sequences of put/delete/get/reopen/merge, checked against a plain
-//! `BTreeMap` reference model — with a hashed keydir, a sorted one, and one
-//! switching order at every reopen; for a sorted keydir, key order too. The highest-leverage test in the whole plan
+//! random sequences of put/delete/get/scan/reopen/merge, checked against a
+//! plain `BTreeMap` reference model — with a hashed keydir, a sorted one, and
+//! one switching order at every reopen; for a sorted keydir, key order and
+//! ranges too. The highest-leverage test in the whole plan
 //! for a storage engine like this — real bugs in a log-structured store
 //! tend to show up only after specific *interleavings* of writes, deletes,
 //! reopens and merges that a hand-written test case is unlikely to think
@@ -22,9 +23,48 @@ enum Op {
     Put(Vec<u8>, Vec<u8>),
     Delete(Vec<u8>),
     Get(Vec<u8>),
+    Scan(Scan),
     Reopen,
     Merge,
     Batch(Vec<BatchOp>),
+}
+
+/// A range read: its bounds, and, for the paged forms, a direction and a
+/// limit. Checked with every scan the engine has: `scan`, `scan_page`,
+/// `scan_keys`, `scan_keys_page` and `count`.
+#[derive(Debug, Clone)]
+struct Scan {
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+    direction: Direction,
+    limit: usize,
+}
+
+/// A bound over a slightly wider alphabet than the keys' ('a'..='g'), so a
+/// bound can lie past every key, and sometimes two bytes long, so it can lie
+/// between keys.
+fn bound_strategy() -> impl Strategy<Value = Bound<Vec<u8>>> {
+    let point = prop::collection::vec(b'a'..=b'g', 1..=2);
+    prop_oneof![
+        1 => Just(Bound::Unbounded),
+        2 => point.clone().prop_map(Bound::Included),
+        2 => point.prop_map(Bound::Excluded),
+    ]
+}
+
+fn scan_strategy() -> impl Strategy<Value = Scan> {
+    (
+        bound_strategy(),
+        bound_strategy(),
+        prop_oneof![Just(Direction::Forward), Just(Direction::Reverse)],
+        0..8usize,
+    )
+        .prop_map(|(start, end, direction, limit)| Scan {
+            start,
+            end,
+            direction,
+            limit,
+        })
 }
 
 /// One operation of a write batch, before versions are known: a version
@@ -66,6 +106,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
         4 => (key_strategy(), value_strategy()).prop_map(|(k, v)| Op::Put(k, v)),
         4 => key_strategy().prop_map(Op::Get),
+        2 => scan_strategy().prop_map(Op::Scan),
         2 => key_strategy().prop_map(Op::Delete),
         1 => Just(Op::Reopen),
         1 => Just(Op::Merge),
@@ -147,6 +188,7 @@ fn run_model(ops: Vec<Op>, orders: Orders) {
                         .copied()
                 );
             }
+            Op::Scan(scan) => check_scan(&db, order, &scan, &model, &versions),
             Op::Reopen => {
                 drop(db);
                 if let Orders::Alternating = orders {
@@ -196,6 +238,11 @@ fn run_model(ops: Vec<Op>, orders: Orders) {
                     want.reverse();
                 }
                 assert_eq!(scan_all_pages(&db, direction, limit), want);
+                let want_keys: Vec<Vec<u8>> = want
+                    .into_iter()
+                    .map(|(k, _, _)| k)
+                    .collect();
+                assert_eq!(scan_all_key_pages(&db, direction, limit), want_keys);
             }
         }
     }
@@ -209,6 +256,84 @@ fn run_model(ops: Vec<Op>, orders: Orders) {
             model.get(k)
         );
     }
+}
+
+/// Check one range read, in every form the engine has, against the model. A
+/// hashed keydir has no order: each scan must refuse, and only `count` work.
+fn check_scan(
+    db: &Engine,
+    order: KeyOrder,
+    scan: &Scan,
+    model: &BTreeMap<Vec<u8>, Vec<u8>>,
+    versions: &BTreeMap<Vec<u8>, u64>,
+) {
+    let start = scan
+        .start
+        .as_ref()
+        .map(Vec::as_slice);
+    let end = scan
+        .end
+        .as_ref()
+        .map(Vec::as_slice);
+    // `BTreeMap::range` panics on an inverted or empty-excluded range; the
+    // engine answers those with nothing, so filter instead.
+    let in_range: Vec<(&Vec<u8>, &Vec<u8>)> = model
+        .iter()
+        .filter(|(k, _)| std::ops::RangeBounds::<[u8]>::contains(&(start, end), k.as_slice()))
+        .collect();
+    assert_eq!(db.count(start, end), in_range.len());
+    if order == KeyOrder::Hashed {
+        assert!(matches!(db.scan(start, end), Err(Error::Unordered)));
+        assert!(matches!(db.scan_keys(start, end), Err(Error::Unordered)));
+        assert!(matches!(
+            db.scan_page(start, end, scan.direction, scan.limit),
+            Err(Error::Unordered)
+        ));
+        assert!(matches!(
+            db.scan_keys_page(start, end, scan.direction, scan.limit),
+            Err(Error::Unordered)
+        ));
+        return;
+    }
+    let want_keys: Vec<Vec<u8>> = in_range
+        .iter()
+        .map(|(k, _)| (*k).clone())
+        .collect();
+    assert_eq!(
+        db.scan_keys(start, end)
+            .unwrap(),
+        want_keys
+    );
+    assert_eq!(
+        db.scan(start, end)
+            .unwrap(),
+        in_range
+            .iter()
+            .map(|(k, v)| ((*k).clone(), (*v).clone()))
+            .collect::<Vec<_>>()
+    );
+    let mut page: Vec<(&Vec<u8>, &Vec<u8>)> = in_range;
+    if scan.direction == Direction::Reverse {
+        page.reverse();
+    }
+    page.truncate(scan.limit);
+    assert_eq!(
+        db.scan_keys_page(start, end, scan.direction, scan.limit)
+            .unwrap(),
+        page.iter()
+            .map(|(k, _)| (*k).clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        db.scan_page(start, end, scan.direction, scan.limit)
+            .unwrap()
+            .into_iter()
+            .map(|(k, found)| (k, found.value, found.version))
+            .collect::<Vec<_>>(),
+        page.iter()
+            .map(|(k, v)| ((*k).clone(), (*v).clone(), versions[*k]))
+            .collect::<Vec<_>>()
+    );
 }
 
 /// Every live key, value and version, read `limit` at a time.
@@ -232,6 +357,26 @@ fn scan_all_pages(db: &Engine, direction: Direction, limit: usize) -> Vec<(Vec<u
             page.into_iter()
                 .map(|(k, found)| (k, found.value, found.version)),
         );
+        if is_last {
+            return all;
+        }
+    }
+}
+
+/// Every live key, read `limit` at a time with `scan_keys_page`.
+fn scan_all_key_pages(db: &Engine, direction: Direction, limit: usize) -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let bounds = match (all.last(), direction) {
+            (None, _) => (Bound::Unbounded, Bound::Unbounded),
+            (Some(a), Direction::Forward) => (Bound::Excluded(a.as_slice()), Bound::Unbounded),
+            (Some(a), Direction::Reverse) => (Bound::Unbounded, Bound::Excluded(a.as_slice())),
+        };
+        let page = db
+            .scan_keys_page(bounds.0, bounds.1, direction, limit)
+            .unwrap();
+        let is_last = page.len() < limit;
+        all.extend(page);
         if is_last {
             return all;
         }

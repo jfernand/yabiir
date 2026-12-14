@@ -10,5 +10,21 @@ categories = ["database-implementations", "encoding"]
 # Not yet: 0.1.0 is published once it has its Db, catalog and Table API.
 publish = false
 
+[features]
+default = ["json", "lz4"]
+# Values as JSON: readable when dumped, for records whose shape changes.
+json = ["dep:serde", "dep:serde_json"]
+# Values as postcard: compact binary, for small fixed-shape records.
+postcard = ["dep:serde", "dep:postcard"]
+# lz4 compression of values above a size (`Compress::Lz4`).
+lz4 = ["dep:lz4_flex"]
+
+[dependencies]
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"], optional = true }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"], optional = true }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+
 [dev-dependencies]
 proptest = "1"
+serde = { version = "1", features = ["derive"] }

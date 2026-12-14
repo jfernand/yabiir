@@ -7,6 +7,11 @@
 //!   a sorted yabiir store scans keys in the order the types compare; and
 //!   [`KeyPrefix`] / [`prefix!`], the range of every key that starts with
 //!   given leading components.
+//! - [`codec`]: how values are stored: a header byte, then the value as
+//!   JSON, postcard or raw bytes (`Json`, `Postcard`, [`Raw`]), lz4
+//!   compressed above a size when that pays ([`Compress`]).
+//!
+//! Cargo features: `json` and `lz4` (both default), `postcard`.
 //!
 //! ```
 //! use yabiir_tables::{Key, prefix};
@@ -19,8 +24,14 @@
 //! assert!(!prefix!("inbox\0").matches(&b.to_bytes()));
 //! ```
 
+pub mod codec;
 mod error;
 pub mod key;
 
+#[cfg(feature = "json")]
+pub use codec::Json;
+#[cfg(feature = "postcard")]
+pub use codec::Postcard;
+pub use codec::{Codec, Compress, Format, FormatId, Raw, Serde, ValueCodec};
 pub use error::{Error, Result};
 pub use key::{Key, KeyPart, KeyPrefix};

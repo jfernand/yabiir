@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 keywords = ["bitcask", "key-value", "embedded-database", "tuple-encoding"]
 categories = ["database-implementations", "encoding"]
-# Not yet: 0.1.0 is published once it has its Db, catalog and Table API.
+# Not published yet: its first user (email-mcp) depends on it by path.
 publish = false
 
 [features]
@@ -20,11 +20,13 @@ postcard = ["dep:serde", "dep:postcard"]
 lz4 = ["dep:lz4_flex"]
 
 [dependencies]
+yabiir.workspace = true
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"], optional = true }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"], optional = true }
 serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
+yabiir-testutil.workspace = true
 proptest = "1"
 serde = { version = "1", features = ["derive"] }

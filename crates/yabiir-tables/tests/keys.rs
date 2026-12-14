@@ -62,7 +62,7 @@ fn assert_order<K: Key + Ord + Debug>(a: &K, b: &K) {
 }
 
 fn assert_round_trip<K: Key + PartialEq + Debug>(k: &K) {
-    assert_eq!(K::from_bytes(&k.to_bytes()).as_ref(), Ok(k));
+    assert_eq!(&K::from_bytes(&k.to_bytes()).unwrap(), k);
 }
 
 /// Decoding arbitrary bytes as `K` returns, and when it accepts them they

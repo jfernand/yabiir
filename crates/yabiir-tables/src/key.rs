@@ -3,6 +3,7 @@
 //! select one contiguous range of keys.
 //!
 //! ```text
+//! u8, u16,
 //! u32, u64     fixed width, big-endian
 //! i64          8 bytes big-endian, with the sign bit flipped
 //! String       the bytes, each 00 written 00 FF, then 00 01
@@ -75,6 +76,30 @@ fn take<const N: usize>(input: &mut &[u8], what: &'static str) -> Result<[u8; N]
         .ok_or(Error::KeyDecode(what))?;
     *input = rest;
     Ok(*head)
+}
+
+impl KeyPart for u8 {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(*self);
+    }
+}
+
+impl Key for u8 {
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        take(input, "a u8 is cut short").map(u8::from_be_bytes)
+    }
+}
+
+impl KeyPart for u16 {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_be_bytes());
+    }
+}
+
+impl Key for u16 {
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        take(input, "a u16 is cut short").map(u16::from_be_bytes)
+    }
 }
 
 impl KeyPart for u32 {
@@ -347,7 +372,7 @@ mod tests {
     fn a_string_followed_by_ff_is_not_read_as_an_escape() {
         let key = ("a".to_string(), u32::MAX);
         assert_eq!(key.to_bytes(), [b'a', 0, 1, 0xff, 0xff, 0xff, 0xff]);
-        assert_eq!(<(String, u32)>::from_bytes(&key.to_bytes()), Ok(key));
+        assert_eq!(<(String, u32)>::from_bytes(&key.to_bytes()).unwrap(), key);
     }
 
     #[test]

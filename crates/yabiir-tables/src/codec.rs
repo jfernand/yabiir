@@ -34,7 +34,7 @@ const LZ4: u8 = 0b0000_0001;
 pub enum Serde {
     /// [`Json`].
     Json,
-    /// [`Postcard`].
+    /// `Postcard` (the `postcard` feature).
     Postcard,
     /// [`Raw`].
     Raw,
@@ -295,11 +295,23 @@ mod tests {
     fn a_plain_value_is_a_zero_header_and_the_payload() {
         let codec = Codec::<Raw>::new(Compress::None);
         assert_eq!(
-            codec.encode(&b"abc".to_vec()),
-            Ok(vec![0, b'a', b'b', b'c'])
+            codec
+                .encode(&b"abc".to_vec())
+                .unwrap(),
+            [0, b'a', b'b', b'c']
         );
-        assert_eq!(codec.decode(&[0, b'a']), Ok(b"a".to_vec()));
-        assert_eq!(codec.decode(&[0]), Ok(vec![]));
+        assert_eq!(
+            codec
+                .decode::<Vec<u8>>(&[0, b'a'])
+                .unwrap(),
+            b"a"
+        );
+        assert!(
+            codec
+                .decode::<Vec<u8>>(&[0])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -344,7 +356,12 @@ mod tests {
         assert_eq!(stored[0], LZ4);
         assert_eq!(stored[1..5], 1000u32.to_le_bytes());
         assert!(stored.len() < 100, "{}", stored.len());
-        assert_eq!(codec.decode(&stored), Ok(value));
+        assert_eq!(
+            codec
+                .decode::<Vec<u8>>(&stored)
+                .unwrap(),
+            value
+        );
         // Below the minimum it stays plain, however compressible.
         let small = vec![b'x'; 63];
         assert_eq!(

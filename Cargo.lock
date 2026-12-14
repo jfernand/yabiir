@@ -2684,6 +2684,18 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "yabiir",
+ "yabiir-testutil",
+]
+
+[[package]]
+name = "yabiir-tables-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde_json",
+ "yabiir-tables",
+ "yabiir-testutil",
 ]
 
 [[package]]

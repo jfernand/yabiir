@@ -49,10 +49,10 @@ fn check<F: Format<V>, V: PartialEq + std::fmt::Debug>(
             .encode(value)
             .unwrap();
         assert_eq!(
-            codec
+            &codec
                 .decode::<V>(&stored)
-                .as_ref(),
-            Ok(value)
+                .unwrap(),
+            value
         );
         let plain = Codec::<F>::new(Compress::None)
             .encode(value)
@@ -191,7 +191,12 @@ fn an_incompressible_value_is_stored_plain() {
         .unwrap();
     assert_eq!(stored[0], 0);
     assert_eq!(stored.len(), value.len() + 1);
-    assert_eq!(codec.decode(&stored), Ok(value));
+    assert_eq!(
+        codec
+            .decode(&stored)
+            .unwrap(),
+        value
+    );
 }
 
 #[cfg(feature = "postcard")]

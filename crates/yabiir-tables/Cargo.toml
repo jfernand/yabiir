@@ -1,0 +1,14 @@
+[package]
+name = "yabiir-tables"
+version = "0.1.0"
+edition.workspace = true
+description = "Typed tables over one yabiir store: order-preserving keys and value codecs"
+license.workspace = true
+repository.workspace = true
+keywords = ["bitcask", "key-value", "embedded-database", "tuple-encoding"]
+categories = ["database-implementations", "encoding"]
+# Not yet: 0.1.0 is published once it has its Db, catalog and Table API.
+publish = false
+
+[dev-dependencies]
+proptest = "1"

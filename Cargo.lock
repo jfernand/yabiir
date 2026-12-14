@@ -2637,6 +2637,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "yabiir-tables"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "yabiir-testutil"
 version = "0.1.0"
 

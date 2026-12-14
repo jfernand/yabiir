@@ -93,6 +93,7 @@ cargo run --bin kv -- /tmp/my-data merge
 |---|---|
 | [`crates/yabiir`](crates/yabiir) | The storage engine. The one published crate; depends on `crc32fast`, `fs2`, `ahash` and, optionally, `tracing`. |
 | [`crates/yabiir-sql`](crates/yabiir-sql) | The SQL front end: parser, AST, planner, executor, over yabiir's public API. |
+| [`crates/yabiir-tables`](crates/yabiir-tables) | Typed tables over one store, in progress: so far order-preserving key encoding (`Key`, `KeyPrefix`, `prefix!`). Depends on nothing outside std. |
 | [`crates/yabiir-cli`](crates/yabiir-cli) | `kv`, the command-line tool. |
 | [`crates/yabiir-loadtest`](crates/yabiir-loadtest) | `loadtest`, the load generator. |
 | [`crates/yabiir-examples`](crates/yabiir-examples) | Example programs with heavy dependencies. |

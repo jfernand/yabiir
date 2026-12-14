@@ -93,7 +93,8 @@ cargo run --bin kv -- /tmp/my-data merge
 |---|---|
 | [`crates/yabiir`](crates/yabiir) | The storage engine. The one published crate; depends on `crc32fast`, `fs2`, `ahash` and, optionally, `tracing`. |
 | [`crates/yabiir-sql`](crates/yabiir-sql) | The SQL front end: parser, AST, planner, executor, over yabiir's public API. |
-| [`crates/yabiir-tables`](crates/yabiir-tables) | Typed tables over one store, in progress: so far order-preserving key encoding (`Key`, `KeyPrefix`, `prefix!`) and value codecs (a header byte; JSON, postcard or raw; lz4 above a size). Optional `serde_json`, `postcard`, `lz4_flex`. |
+| [`crates/yabiir-tables`](crates/yabiir-tables) | Typed tables over one store: order-preserving keys (`Key`, `prefix!`), value codecs (JSON, postcard or raw; lz4 above a size), fixed table ids with a schema check, range and prefix queries, atomic multi-table batches. Optional `serde_json`, `postcard`, `lz4_flex`. |
+| [`crates/yabiir-tables-cli`](crates/yabiir-tables-cli) | `yabiir-tables`, which prints a tables store's schema and dumps its tables. |
 | [`crates/yabiir-cli`](crates/yabiir-cli) | `kv`, the command-line tool. |
 | [`crates/yabiir-loadtest`](crates/yabiir-loadtest) | `loadtest`, the load generator. |
 | [`crates/yabiir-examples`](crates/yabiir-examples) | Example programs with heavy dependencies. |

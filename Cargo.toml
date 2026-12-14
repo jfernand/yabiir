@@ -2,7 +2,8 @@
 #
 # - `crates/yabiir`: the storage engine, the one published crate.
 # - `crates/yabiir-sql`: a small SQL front end over a store.
-# - `crates/yabiir-tables`: typed tables: order-preserving keys, value codecs.
+# - `crates/yabiir-tables`: typed tables over one store.
+# - `crates/yabiir-tables-cli`: `yabiir-tables`, which inspects a tables store.
 # - `crates/yabiir-cli`: `kv`, a command-line front end.
 # - `crates/yabiir-loadtest`: `loadtest`, a load generator.
 # - `crates/yabiir-examples`: example programs with heavy dependencies.

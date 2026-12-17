@@ -4,7 +4,7 @@
 > each is marked with what became of it.
 
 A review of structure, formatting and testing ahead of the 0.6.0 work (ordered keydir) described in
-email-mcp's design report ISSS-TR-0503. Observations only; nothing below has been changed yet.
+email-mcp's design report ISSS-TR-0010. Observations only; nothing below has been changed yet.
 
 ## Status at review time
 

@@ -18,7 +18,7 @@
   credit: "JAVIER FERNANDEZ, EDITOR",
   contact: "jfernand@me.com",
   date: "2026-11-12",
-  docid: "ISSS-TR-0505",
+  docid: "ISSS-TR-0012",
   running: "Reading Databases — Part I: DynamoDB · Part II: LMDB",
   abstract: [
     _Append Only_ builds a database one relational step at a time. Its Chapter 3 turns a query like
@@ -51,7 +51,7 @@
       §2 and §5 only) · Bitcask (Basho 2010)]),
     ("Purpose", [Decide what _Append Only_ builds after Chapter 3, and what it can skip]),
     ("Copies", [#cd[refs/] — every paper cited here, as PDF]),
-    ("Related", [_Append Only_ chapters 2 and 3 · ISSS-TR-0503 (email-mcp on yabiir and a table layer)]),
+    ("Related", [_Append Only_ chapters 2 and 3 · ISSS-TR-0010 (email-mcp on yabiir and a table layer)]),
   ),
 )
 
@@ -292,7 +292,7 @@ global secondary indices and transactions are separate services that the figure 
   None of the distributed machinery applies to a single node. The rule that does apply is the
   shape of the write path: *a write is done when its log record is durable*, and every other
   structure is derived from the log. That is already yabiir's design, and `sync_on_put` with group
-  commit (ISSS-TR-0502), which the writer thread now does by writing each queue of batches with
+  commit (ISSS-TR-0007), which the writer thread now does by writing each queue of batches with
   one fsync, is its single-node version of "a quorum has persisted the record."
 ]
 
@@ -1378,7 +1378,7 @@ Neither choice is free. It's a choice between paying all the time (LMDB) and pay
 #callout(kind: "ok", "For yabiir")[
   This is a measurement the book could make, and should. How many bytes does merge write per byte
   of user data, at a given rate of overwrites? How much write throughput is left while a merge
-  runs? yabiir's merge already rewrites files in batches (ISSS-TR-0501), and its metrics count the
+  runs? yabiir's merge already rewrites files in batches (ISSS-TR-0006), and its metrics count the
   files compacted and entries copied, but not bytes, so the measurement is still to be made. Chu's ">>2N" is an argument, not a measurement, and the book can test it on a
   real compactor.
 ]

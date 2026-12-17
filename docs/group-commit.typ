@@ -7,7 +7,7 @@
   credit: "JAVIER FERNANDEZ, EDITOR",
   contact: "jfernand@me.com",
   date: "2026-09-17",
-  docid: "ISSS-TR-0502",
+  docid: "ISSS-TR-0007",
   running: "yabiir — Group Commit for sync_on_put",
   abstract: [
     #cd[yabiir] is a from-scratch Rust implementation of Bitcask, the

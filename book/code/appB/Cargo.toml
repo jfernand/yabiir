@@ -1,0 +1,16 @@
+[package]
+name = "typed-tables"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Not a member of the yabiir workspace: book programs build on their own.
+[workspace]
+
+[[bin]]
+name = "mail"
+path = "src/main.rs"
+
+[dependencies]
+yabiir-tables = { path = "../../../crates/yabiir-tables" }
+serde = { version = "1", features = ["derive"] }

@@ -244,7 +244,8 @@ A table id in front of every key divides one sorted store into tables, each in i
 ```
 
 A scan of table 2 is a prefix scan on `0x0002`, and it can't reach a key of table 1 or 3. That's
-a tables layer, and of the storage engine under it, it needs one change: an ordered keydir.
+a tables layer, and of the storage engine under it, it needs one change: an ordered keydir. @app-typed-tables builds
+it, with tables declared in Rust.
 
 That's a sorted index: slower by a few comparisons per lookup, and able to answer every question in
 order. @ch-sql shows how a query in SQL becomes a `get` or a `scan`, and @ch-secondary orders a
@@ -263,8 +264,8 @@ table by something other than its key.
 
 // chapter-status:begin
 // stage: research-done
-// revision: 5
-// body: ba9547e8f52a
+// revision: 6
+// body: 83e237782f3d
 // activity: 2026-11-22 | r3 | stage | yabiir | note | migrated from Incipient; prose incomplete
 // activity: 2026-11-22 | r3 | stage | yabiir | note | research-done -> early-draft
 // activity: 2026-11-23 | r3 | stage | yabiir | note | author: chapters nobody has reviewed are research-complete

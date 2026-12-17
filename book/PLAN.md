@@ -386,3 +386,11 @@ an extension, with grouping defined over sets so it doesn't smuggle bags back in
 - Computed columns in the select list, named by `AS` or by the expression as written, in both
   layers (`Plan::Compute`, `ProductPlan::compute`). An `IN` subquery
   can return a computed column: the test compares it with the attribute around it (`Filter::Expr`).
+
+## Typed tables (2026-12-16)
+
+Appendix B, *Typed Tables*, covers `yabiir-tables`: tables declared in Rust (`TableDef`, fixed `u16`
+ids), the tagless key encoding with its `00 01` string terminator, per-value codecs with lz4, atomic
+batches across tables, the schema record and the open-time check (mismatches, retired ids), the lock,
+and the `yabiir-tables` inspector. Chapter 2's "Tables as key ranges" points to it. Every output is
+from `book/code/appB/run.sh`. Not reviewed by the author.

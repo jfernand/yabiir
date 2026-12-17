@@ -39,6 +39,7 @@
 
 #appendices[
 #include "chapters/A-bags-and-nulls.typ"
+#include "chapters/B-typed-tables.typ"
 ]
 
 #group-start[Bibliography]
